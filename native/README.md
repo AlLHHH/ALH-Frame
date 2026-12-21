@@ -1,134 +1,175 @@
-# ALH Frame Standard — 自研补帧内核
+# ALH Frame — 自研补帧内核（Lite / Standard / Pro 三档）
 
-单文件 C++17，无第三方依赖，不加载任何模型权重。它只做一件事：吃掉一串 YUV420p 帧，在每两帧之间生成 `倍率-1` 张中间帧，再吐出来。解码、编码、封装都交给外面的 ffmpeg。
+单文件 C++17 内核 + 一层薄 CLI，无第三方依赖，不加载任何模型权重。它只做一件事：吃掉一串 YUV420p 帧，在每两帧之间生成 `倍率-1` 张中间帧，再吐出来。解码、编码、封装都交给外面的 ffmpeg。
 
-文件：[`alhift.cpp`](alhift.cpp)，437 行。
+当前定型版本：**R4 `alhift-4.3+gdf9cd622+abi2`**（ABI 2，算法表版本 7）。
+
+## 文件
+
+| 文件 | 内容 |
+| --- | --- |
+| [`alhift.cpp`](alhift.cpp) | 内核本体：金字塔、块匹配、稠密流调度、合成与 C ABI 实现 |
+| [`alhift_cli.cpp`](alhift_cli.cpp) | 命令行入口 `alh_cli_main` + `main`：参数解析、`--selftest` / `--stress`、旧 `opt` 兼容 |
+| [`alhift_lib.cpp`](alhift_lib.cpp) | 库模式便捷封装（`alh_interp_pair` 等） |
+| [`alh_tiers.h`](alh_tiers.h) | **三档唯一预设表** `ALH_TIERS[3]` 与 fingerprint 计算 |
+| [`alh_api.h`](alh_api.h) | 对外 C ABI（`AlhConfig` / `AlhStats` / 13 个导出符号） |
+| [`alh_engine.h`](alh_engine.h) | 内核内部接口（`create` / `interp` / `set_tier_config` …） |
+| [`alh_simd.h`](alh_simd.h) | SAD / 采样等热点函数的 SIMD 与标量实现 |
+| [`alh_v3.h`](alh_v3.h) | 块匹配 / 基础滤波 / 亚像素 GN 等共用组件 |
+| [`alh_flow_dis.h`](alh_flow_dis.h) | 多尺度双向 DIS 稠密光流与像素级平滑 |
+| [`alh_flow_v4.h`](alh_flow_v4.h) | 全分辨率鲁棒 Census 变分、相机/分层几何、遮挡与软投影 |
+| [`tests/kernel_unit.cpp`](tests/kernel_unit.cpp) | C ABI / 去重 / 边界 / 并发单元测试，见 [tests/README.md](tests/README.md) |
+| [`build.ps1`](build.ps1) | Android 三 ABI 库 + CLI、Windows CLI 的构建与导出/依赖核验 |
+| `dist/` | 构建产物：`android/<abi>/libalhift.so`、`android-cli/<abi>/alhift`、`win/alhift.exe`、`include/`、`BUILD.txt`（不入库） |
+
+预设表是唯一真源：任何端（Android App / 桌面测试）都只读 `ALH_TIERS`，不要各自抄参数。
 
 ## 命令行
 
 ```
-alhift <in.yuv|-> <W> <H> <帧数> <out.yuv|-> [倍率=2] [选项=3]
+alhift <in.yuv|-> <W> <H> <帧数> <out.yuv|-> [倍率=2] [选项] [--tier=lite|std|pro] [--dedup=0|1] [--threads=N]
+alhift --build-tag
+alhift --version                 # build tag + abi + 三档 fingerprint
+alhift --print-fingerprint       # lite=0x.. std=0x.. pro=0x..
+alhift --selftest [W H 对数]      # 内置合成对：SSIM / PSNR / ms、SIMD 与标量一致性
+alhift --stress                  # 真机边界批量自检（尺寸/容量/换档/并发/非法参数）
 ```
 
 - `in` / `out` 传 `-` 表示 stdin / stdout，用于接管道。
 - `<帧数>` 是输入帧数，必须给准，内核靠它判断什么时候收尾。
-- 输入必须是无头的 YUV420p，平面顺序 Y、U、V，行内无对齐填充（ffmpeg 的 `-f rawvideo -pix_fmt yuv420p` 就是这个格式）。
-- 倍率可以是小数（24fps→60fps 就是 2.5），内核按累积相位取整出帧。
-- 输出帧数 = `round(输入帧数 × 倍率)`，不额外多写一帧；进度行 `k=<i>` 打到 stderr，收尾一行 `wrote <n> frames dup=<d>`。
+- 输入必须是无头 YUV420p，平面顺序 Y、U、V，行内无对齐填充（ffmpeg 的 `-f rawvideo -pix_fmt yuv420p` 就是这个格式）。`W` / `H` 必须是偶数，否则直接 `bad args` 退出（2）。
+- 倍率可以是小数（24→60fps 就是 2.5），允许范围 1.01..512；内核拒绝 `帧数 × 倍率 > 2e9`。省略倍率的老写法 `alhift in W H N out <opt|tier>` 仍然兼容。
+- 输出帧数 = `round(输入帧数 × 倍率)`；进度行 `k=<i>` 打到 stderr，收尾一行 `wrote <n> frames dup=<d> cut=<c> peak=<KB>KB`。
+- `--tier=lite|std|pro` 是正式入口（也接受 `--profile=`）。三档参数只在这张预设表里，App 只传档位名。
+- `[选项]` 是第 7 个位置参数（旧的数字 opt），只为旧内核和单点调试保留。给了 `--tier` 时，新内核只保留 opt 里的 4096 位（去重复帧），其余位一律忽略（`apply_dedup_only`）；没给 `--tier` 时才按整张位表 `apply_legacy`。
+- 去重复帧：`--dedup=0|1`（也接受 `--dedup` / `--no-dedup`）显式开关；不传时按预设，三档都是开。阈值随噪声自适应。C ABI 可通过 `alh_set_flags(ctx, ALH_F_DEDUP_OFF)` 关闭，详见 [tests/ABI-v1-v2.md](tests/ABI-v1-v2.md)。
+- 旧二进制没有 `--build-tag` / `--tier` / `--dedup`，App 检测后按旧 opt 走兼容路径。
 
-选项按位叠加：
+环境变量：
 
-| 位 | 含义 | 建议 |
-| --- | --- | --- |
-| 1 | 亚像素细化（抛物线插值） | 可开，收益 0.0002 级别，慢 20% |
-| 2 | 时域矢量融合 | 不要开，实测 SSIM 从 0.9907 掉到 0.9386 |
-| 4 | 严格权重（置信度恒为 1） | 开，720p 最好 |
-| 8 | 4×4 精修 | 不要开，-2 dB |
-| 16 | 多遍中值 | 无收益 |
-| 32 | 最细层搜索半径 6 | 无收益 |
-| 64 | 16px 块 | 不要开，-2.5 dB |
-| 256 | 双线性矢量场 | 弱收益，可开 |
-| 512 | 多假设 WTA | 无收益，慢 1.8 倍 |
-| 1048576 | 稠密 LK 精修（窗口跨 3×3 块、窗口内矢量双线性采样）| 中性 |
-| 8388608 | 逐像素稠密光流档（1/8→1/2 金字塔 + 全分辨率细化）| 单独用 foreman 0.9433，慢 2× |
-| 4194304 | 低分辨率稠密流场（缩到短边 250/400 解算再放大）| **Pro 档用它**，720p 0.9829，比块匹配省时 |
-| 268435456 | 流场与块场逐像素择优 | 与 4194304 搭配，边缘更稳 |
-| 1073741824 | 变分光流（SOR 迭代）| 实验位，未达默认门槛，关 |
-| 536870912 | 逐像素候选竞争 | +0.0023，但慢 2.7×，默认关 |
-| 16777216 | 光流用块匹配场做种子 | 实测更差，别开 |
-| 1024 | 真实反向场 | 单独无用，配合 131072 才有意义 |
-| 2048 | 一致性硬回退 | 实拍片 -0.001，别开 |
-| 4096 | 去重复帧 | 按需，见下 |
-| 8192 | 匹配前 3×3 模糊 | 无收益 |
-| 16384 | 逐像素可信度（σ=40） | 开，与 32768 一起用 |
-| 32768 | OBMC 4-tap 重叠加权 | 开，减少块状接缝 |
-| 65536 | 反向场遮挡权重 | 中性偏负，别开 |
-| 131072 | 反向场候选选择 | **开**，实拍 +0.0046 |
-| 262144 | 场景切换检测 | **开**，切镜不糊 |
-| 524288 | LK 亚像素精修 | 开，实拍 +0.0023，慢 15% |
-| 2097152 | Super SloMo 式双侧可见性 | 实测 -0.0013，别开 |
-| 33554432 | 最细层搜索半径 8 | **开**，实拍 +0.0035，只慢 10% |
-| 67108864 | 最细层搜索半径 12 | 数据不稳，别用 |
-| 134217728 | 最细层搜索半径 16 | 再 +0.0014，但慢 60%，高分片不划算 |
+| 变量 | 作用 |
+| --- | --- |
+| `ALH_THREADS=<n>` | 本进程线程预算，钳在 1..16。不设（或 0）时取 `min(8, hardware_concurrency()-1)`；App 按「总核数 / 并发路数」显式给。 |
+| `ALH_PROF=1` | 往 stderr 打逐对计时：`prof pair match=..ms flow=..ms synth=..ms total=..ms`；只用于基准，不影响 `k=` 进度行。 |
+| `ALH_SCALAR=1` | 强制标量路径，用于和 SIMD 逐字节对照（`--selftest` 自动做一次）。 |
+| `ALH_SILENT=1` | 关掉 verbose 逐对自述（`sigma=` / `pair ...`）；进度行也会消失，App 不用。 |
+| `ALH_X_*` | 单点调参覆盖项，覆盖预设表同名字段；正式三档不依赖。 |
+| `ALH_DUMP_FIELD=<path>` | 导出首对帧逐像素 `(u,v)`（float 交错）。 |
+| `ALH_OCC_THR` / `ALH_VIS_SIG2` / `ALH_ST_SPEED` | 遮挡阈值 / 可见性 σ² / 自测速度调试旋钮，默认值即可。 |
 
-默认 `3` 只是历史默认值。**推荐 `33997061`**（= 1|4|256|16384|32768|131072|262144|524288|33554432，即亚像素 + OBMC + 可信度 + 反向候选 + 场景切换 + LK + 最细层 rad8）；App 里就是这个值，勾去重时再 `|4096`。
+stderr 契约（按行）：`k=<i>` 每处理完一对打一行；`prof pair ...` 仅 `ALH_PROF=1`；收尾 `wrote ...`；verbose 还会打 `sigma=...` 和 `pair ...`（其中 `pair dup` / `pair cut` / `pair dissolve` 表示整对复制）。解析进度只认 `k=`。
+
+## 构建
+
+内核本体和 CLI 是两个编译单元，`alhift.cpp` 里没有 `main`：
+
+```bash
+# Linux / macOS CLI
+g++ -O2 -std=c++17 -o alhift alhift.cpp alhift_cli.cpp
+g++ -O2 -std=c++17 -static-libstdc++ -o alhift alhift.cpp alhift_cli.cpp
+
+# Android（NDK r26+）CLI；库模式换 alhift_lib.cpp 并加 -shared
+$NDK/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android24-clang++ \
+  -O2 -std=c++17 -static-libstdc++ -o alhift-arm64 alhift.cpp alhift_cli.cpp
+```
+
+Android 上不加 `-static-libstdc++` 会缺 `libc++_shared.so`。仓库里 Android 三 ABI 与 Windows CLI 的实际构建走 `build.ps1`（PowerShell）：
+
+```powershell
+.\build.ps1              # arm64-v8a / armeabi-v7a / x86_64 + Windows CLI
+.\build.ps1 -NoWin       # 只出 Android
+```
+
+脚本按 `alhift.cpp / alhift_cli.cpp / alhift_lib.cpp / 头文件 / build.ps1` 内容串接的 SHA-256 生成 build id，并核对每个产物的导出符号与 `NEEDED`，写进 `dist/BUILD.txt`。
+
+## 当前构建与指纹
+
+| 项 | 值 |
+| --- | --- |
+| build tag | `alhift-4.3+gdf9cd622+abi2` |
+| ABI 版本 | `ALH_ABI_VERSION = 2` |
+| 算法预设表版本 | `ALH_TIER_TABLE_VERSION = 7` |
+| Lite fingerprint | `0x233EE8B6` |
+| Standard fingerprint | `0x9CC86F28` |
+| Pro fingerprint | `0xC241053F` |
+| C ABI 导出（13 个） | `alh_build_tag alh_create alh_destroy alh_interp_pair alh_interp_planes alh_reconfigure alh_reset alh_reset_sequence alh_set_flags alh_set_threads alh_set_tier alh_stats alh_tier_fingerprint` |
+| Android `.so` 的 NEEDED | `libm.so liblog.so libdl.so libc.so` |
+
+`--version` / `--print-fingerprint` 打的就是上表；任何端算出的预设 fingerprint 必须和它一致，否则说明预设表被改过。
+
+## 三档预设（照 `alh_tiers.h`）
+
+| 字段 | Lite | Standard | Pro |
+| --- | --- | --- | --- |
+| 金字塔层数 / 自适应减层 | 3 / 开 | 4 / 关 | 6 / 关 |
+| 块尺寸 / 细网格 | 8 / — | 8 / 4×4 | 8 / 4×4 |
+| 匹配窗外扩 | 2 | 4 | 4 |
+| 搜索半径（粗层 / 最细层） | 6 / 2 | 10 / 2 | 12 / 2 |
+| 运动路线 `flow_mode` | 0 单向块匹配 | 4 多尺度双向 DIS | 3 全分辨率鲁棒变分 |
+| 反向场 / 反向候选 | 关 / 关 | 开 / 开 | 开 / 开 |
+| 亚像素精修 | 关 | GN 4 轮 | GN 5 轮 |
+| 可见性 | 残差门控 | 对称可见性 | 对称可见性 + 遮挡分层 |
+| 遮挡掩膜 | 关 | 开（羽化 0） | 开（羽化 0，软投影） |
+| 全局平移种子半径 | — | 8 | 12 |
+| 光照/曝光补偿 | 关 | 关 | 开 |
+| 全分辨率细化 | 关 | 1 轮 | 5 轮变分 |
+| 场景切换 / 叠化 / 去重 | 开 / 关 / 开 | 开 / 开 / 开 | 开 / 开 / 开 |
+| 多假设 | 1 | 2 | 2 |
+| 时域场混合 | 0.30 | 0 | 0.45 |
+
+三档定位：
+
+- **Lite（极速）**：单向分层块匹配 + 双线性矢量 + 残差门控 + 紧凑细线重采样；不建反向场、不做亚像素精修、变分细化和遮挡处理。最快，适合长视频快速预览。
+- **Standard（普通多尺度稠密光流）**：在 4 层金字塔上跑双向 DIS 稠密光流与像素级平滑，加对称逆向采样、反向场候选、叠化检测、细线/静止保护与去重复帧；速度与画质均衡。
+- **Pro（全分辨率鲁棒变分与遮挡软投影）**：6 层金字塔 + 全分辨率 Census 鲁棒变分精修，边缘引导与相机/相似变换几何估计，按层做遮挡判定与软投影合成，附光照/曝光补偿与细线紧凑覆盖积分；最慢，复杂运动、大位移、视差与遮挡场景更稳。
+
+## 算法（`--tier=std` / `pro` 要点）
+
+1. **Lite**：源帧 2×2 盒采样建 3 层自适应金字塔（小运动自动减层）；最粗层 8×8 块匹配穷举半径 6，细层预测式搜索半径 2，重叠窗 SAD + 位移惩罚；双线性取矢量、残差一致性门控加权合成；重复对检测后直接复制；细线用紧凑覆盖积分重采样。
+2. **Standard**：4 层金字塔上对前向、反向分别求解多尺度 DIS 稠密光流（粗层穷举半径 10、细层局部预测半径 2），像素级平滑后做对称逆向采样；双向可见性加权、反向场候选、叠化检测与细线/静止保护；块内 Gauss-Newton 亚像素精修。
+3. **Pro**：在更细的 6 层金字塔上构建双向稠密流，再用全分辨率鲁棒 Census 变分迭代（5 轮）细化；边缘引导与相机/相似变换模型估计背景和独立前景层，按层做遮挡判定与软投影合成，加入光照/曝光补偿、细线紧凑覆盖积分与极静区同时刻混合。
+4. **特殊对**：帧间 MAD 小于自适应阈值（`1.6σ`，钳 0.8–8）且细节变化少 → 直接复制当前帧（去重）；MAD 超场景切换阈值且模型解释不了 → 整对复制（硬切）；叠化检测命中 → 按时刻线性混合（Lite 预设关闭叠化检测）。
+
+Pro 的相机模型、分层软投影与曝光修正可由 `ALH_OCC_THR` 等调试旋钮观测，但正式三档不依赖环境变量覆盖。
+
+## 实测与验收
+
+| 项 | 结果 |
+| --- | --- |
+| 110 帧独立业界光流横评全量 mSSIM | **Standard 0.8884 / Pro 0.8921**（对比 OpenCV `DIS_HQ+occ` 0.8605、旧版 v3 0.8345） |
+| 248 对去重三档核验 | TP=90 / FP=0 / FN=0 / TN=158；`--dedup=0` 零事件 |
+| 原版 20 项行为契约 | 20/0 全绿 |
+| 1080p Pro 峰值内存 | 174 MB（Windows 主机 CLI 实测） |
+| 1080p 3× 主机耗时（4 线程） | Standard 1110.86 ms/对，Pro 2245.38 ms/对 |
+| `--selftest` 360p PSNR / SSIM | Lite 30.5390 / 0.958242 · Std 33.6113 / 0.979712 · Pro 34.1053 / 0.980865 |
+| `--selftest` 720p PSNR / SSIM | Lite 31.6342 / 0.965046 · Std 33.7047 / 0.978734 · Pro 34.2704 / 0.979820 |
+| 标量 vs SIMD | 三档输出逐字节一致 |
+
+**以上为 Windows 主机 CLI 成绩；Android 真机/模拟器端到端验证（帧数、帧率、PTS、音画同步与内核缓存刷新）见仓库发布记录与 `RELEASE-REPORT.md`。**
 
 ## 接 ffmpeg（最常用）
 
 ```bash
 # 30fps → 60fps，全程管道，不落中间文件
 ffmpeg -i in.mp4 -an -f rawvideo -pix_fmt yuv420p - \
-  | ./alhift - 1280 720 300 - 2 4 \
+  | ALH_THREADS=4 ./alhift - 1280 720 300 - 2 --tier=std --dedup=1 \
   | ffmpeg -f rawvideo -pix_fmt yuv420p -s 1280x720 -r 60 -i - \
+      -vf "tpad=stop_mode=clone:stop_duration=1,trim=end_frame=600,setpts=N/(60*TB)" \
       -c:v libx264 -crf 19 -pix_fmt yuv420p out.mp4
 ```
 
-`300` 是源帧数。要接音轨就再套一层：把原始 `in.mp4` 作为第二路输入，`-map 0:v:0 -map 1:a:0 -c:a copy`。
+`300` 是源帧数。要接音轨就再套一层：把原始 `in.mp4` 作为第二路输入，`-map 0:v:0 -map 1:a:0 -c:a copy`。编码端的 `tpad + trim` 负责把段钉到计划帧数。
 
-有损流程要注意：`-pix_fmt yuv420p` 两边必须一致，中间不要插 `scale`，否则内核拿到的是错的平面尺寸。
-
-## 编译
-
-任何 C++17 编译器都行，源码没有平台相关代码：
-
-```bash
-# Linux / macOS
-g++ -O2 -std=c++17 -o alhift alhift.cpp            # 或 clang++
-g++ -O2 -std=c++17 -static-libstdc++ -o alhift alhift.cpp   # 想要可搬运的二进制
-
-# Android（NDK r26 及以上）
-$NDK/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android24-clang++ \
-  -O2 -std=c++17 -static-libstdc++ -o alhift-arm64 alhift.cpp
-$NDK/toolchains/llvm/prebuilt/<host>/bin/x86_64-linux-android24-clang++ \
-  -O2 -std=c++17 -static-libstdc++ -o alhift-x86_64 alhift.cpp
-
-# Windows（MSVC）
-cl /O2 /std:c++17 /EHsc alhift.cpp
-```
-
-Android 上不加 `-static-libstdc++` 会缺 `libc++_shared.so`。
-
-## 算法
-
-1. **金字塔**：源帧先 2×2 盒采样降到 `min(4, 1+log2(min(W,H)/40))` 层。
-2. **块匹配**：每层 8×8 块做 SAD 全搜索，粗层半径 8，往下每层收窄到 2，最细层默认 3，位 33554432 切到 8（推荐，实拍 +0.0035，只慢 10%），67108864→12、134217728→16；两遍搜索（第二遍在前一遍结果附近细化），矢量幅度按 `0.02*(|dx|+|dy|)` 罚一下，避免平坦区乱跳。多线程按行切。
-3. **后处理**：矢量场上采样 ×2，做 3×3 分量中值，抹掉孤立错矢量。
-4. **合成**：`p0 = 双线性采样(a, x - v*t)`、`p1 = 双线性采样(b, x + v*(1-t))`，用匹配代价算置信度 `c = 1/(1+meanSAD²/900)`，权重 `w0 = (1-t)(0.35+0.65c)`、`w1 = t(0.35+0.65c)`；两边都越界时退化为两帧线性混合。色度按同块矢量搬运。
-5. **去重复帧**（位 4096）：相邻两帧按 4 像素采样算平均绝对差（MAD），小于阈值就判定为重复，直接复制当前帧、跳过整条估计链，可省一半算力。
-   阈值不是常数而是 `1.6 × 噪声σ`（σ 由拉普拉斯响应 MAD/6 估计，钳在 0.8–8.0），因为实测纯噪声静止画面的帧间 MAD 约 1.5σ，而真实运动画面 ≥3σ；写死 0.8 会让颗粒重的片子永远判不出重复。实测：无重复帧的 24 帧里 0 次误判；人为插了 8 组重复帧的素材判出 8 次；加 σ=6 颗粒的静止片全部判为重复；真实运动（foreman）0 次。环境变量 `ALH_DUP` 可覆盖阈值。
-
-## 实测
-
-合成真值（60fps 逐帧已知），只算插帧，不含编解码：
-
-真实拍摄素材 foreman（352×288，15→30fps，真值取实拍奇数帧，只比插出来的那些帧）：
-
-| 配置 | SSIM | 相对 minterpolate（0.9478） |
-| --- | --- | --- |
-| 早期版本（opt 261） | 0.9288 | 差 0.019 |
-| + OBMC + 逐像素可信度（49413） | 0.9369 | 差 0.011 |
-| + 反向场候选（131072） | 0.9415 | 差 0.006 |
-| + LK 精修（524288） | 0.9438 | 差 0.004 |
-| + 最细层 rad8（33554432） | 0.9473 | 差 0.0005 |
-| + 重叠窗代价 + 噪声自适应惩罚（默认） | 0.9488 | 追平 0.0002 |
-
-合成素材 1280×720 30→60：干净片 0.9870（minterpolate 0.9864，耗时 13.1 s 对 14.4 s）；加噪片 0.8094（minterpolate 0.7838）。360×640 干净片 0.9907 / 39.79 dB，比 minterpolate 快一倍。
-
-代价函数是这一轮最大的一笔：块匹配不再只算 8×8 块内 SAD，而是算块外扩 2 像素的 12×12 窗，再按 `pen × (|dx|+|dy|)` 惩罚位移。`pen` 由首帧噪声自动定：干净片取 0.25（对齐 ffmpeg 的 `COST_PRED_SCALE=64` 等效强度），σ 越大越松，下限 0.02——噪声让 SAD 不可靠时，重罚会把矢量场压回零矢量，画面反而糊。想手动干预可用环境变量 `ALH_PEN`（惩罚系数）、`ALH_WIN`（外扩像素）。
-
-误差分布（紧挨着真值比）：运动区平均绝对误差 3.64 对 1.86，静止区 0.67 对 0.84。差距全在运动区的矢量精度上，所以唯一真正有效的旋钮是最细层的搜索半径。
-
-试过但没收益的路子，别再走一遍：双向一致性校验、多假设 WTA、4×4 精修、16px 块、加大搜索半径、时域矢量融合、双线性矢量场、放大 2 倍再插值再缩回。全部被数据否决。
+有损流程要注意：`-pix_fmt yuv420p` 两边必须一致，中间不要插 `scale`，否则内核拿到的是错的平面尺寸。宽高是奇数时内核直接拒收，调用方应改走 ffmpeg 兜底。
 
 ## 已知限制
 
-- 实拍片与 `minterpolate` 打平（0.9488 对 0.9486）；720p 合成片领先（0.9870 对 0.9864），360p 领先约 0.004；速度略快（720p 30 对帧 13.1 s 对 14.4 s）。
-- 不接 `trim` 单独用时，输出比 `N×倍率` 多 1 帧（末帧照抄），下游要自己裁。
-- 只在整数像素上匹配（LK 精修只补亚像素），大位移、快速旋转的镜头仍会出错矢量。
-- 没有遮挡推理，前景完全盖住背景时会糊一下。
-- 块大小固定 8×8，物体运动小于一个块时矢量容易归零。
-- 只吃 YUV420p，10-bit 和高色度采样不支持。
+- 只吃 YUV420p，10-bit 和高色度采样不支持；宽高必须是偶数。
+- 合成/自建探针成绩不能直接等于实拍留出集表现；Pro 在强噪声小运动样本上仍偶有倒挂。
+- 同时给 `--tier` 和数字 opt 时，opt 只剩 4096（去重）位有效；调参前先确认要的是哪一份参数。
+- v2 ABI 下同一个 ctx 不能并发调用（每路一个 ctx）；输出缓冲 `out_cap` 在 `alh_interp_planes` 里按字节计，不是帧数。
+- 输出比 `N×倍率` 多一帧的旧行为还在（末帧照抄），下游用 `trim=end_frame` 裁。
 
 ## 许可
 
-内核源码随仓库按 Apache-2.0 发布（见根目录 [LICENSE](../LICENSE)）。它不链接 ffmpeg，因此不受 ffmpeg 的 GPLv3 约束；你的调用方如果链接 GPL 版 ffmpeg，那是调用方自己的事。
+内核源码随仓库按 Apache-2.0 发布（见根目录 [LICENSE](../LICENSE)）。它不链接 ffmpeg，因此不受 ffmpeg 的 GPLv3 约束；调用方如果链接 GPL 版 ffmpeg，由调用方自行处理许可。

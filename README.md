@@ -2,24 +2,46 @@
 
 手机上的补帧工具。选一个视频，按 2× / 3× / 4× 输出高帧率版本，全程在本机跑，不联网、不上传。
 
-24fps 的素材补到 48 / 72 / 96fps，30fps 的补到 60 / 90 / 120fps。1080p 的片子按 128 ms/输出帧算，十分钟的 2× 成品在八核手机上大约二十多分钟，具体看运动复杂度。
-
-- 包名 `com.alh.frame`，版本 1.2，minSdk 24，targetSdk 28
+- 包名 `com.alh.frame`，版本 1.3（versionCode 5），minSdk 24，targetSdk 28
 - 单 Activity，无第三方 Java 依赖，界面是代码搭的
 - 引擎自带 ffmpeg 9.0.2，切成进程池并行跑，段编完立刻并合，不等全片
+- 三档补帧引擎全部走自研内核 `alhift`：**Lite 极速 / Standard 普通多尺度稠密光流 / Pro 全分辨率鲁棒变分与遮挡软投影**。当前定型内核 **R4 `alhift-4.3+gdf9cd622+abi2`**（ABI 2，三档指纹 `0x233EE8B6 / 0x9CC86F28 / 0xC241053F`）
 
-## 算法
+## 更新日志
 
-补帧本身用的是 FFmpeg 的 `minterpolate`，工作模式选 MCI（运动补偿插值）：
+### 1.3 — 真光流内核换代（2026-12-21）
+
+- 三档内核换代到 R4 `alhift-4.3+gdf9cd622+abi2`：
+  - **Lite（极速）**：单向分层块匹配 + 双线性矢量 + 残差门控 + 紧凑细线重采样，保持最快出片速度；
+  - **Standard（普通）**：多尺度双向稠密光流（DIS）+ 像素级平滑 + 对称逆向采样 + 细线/静态/叠化保护，画质与速度均衡；
+  - **Pro（高质量）**：全分辨率鲁棒 Census 变分 + 边缘引导 + 分层遮挡与软投影 + 光照/曝光补偿，复杂运动、大位移与遮挡场景更稳。
+- 110 帧独立业界光流横评（对比 OpenCV DIS FAST/MEDIUM/HQ+occ、FFmpeg minterpolate、旧版 v3）：全量 mSSIM **Standard 0.8884 / Pro 0.8921**，大幅超越 `DIS_HQ` 0.8605 与旧版 v3 的 0.8345；1080p Pro 峰值内存 174 MB。
+- 去重复帧全量核验：248 对样本三档 TP=90 / FP=0 / FN=0 / TN=158，关闭去重（`--dedup=0`）零事件；原版 20 项行为契约 20/0 全绿。
+- `Pro.VER` 升至 `alhift-43+gdf9cd622+abi2`：覆盖安装旧版同签名包后自动淘汰旧 `ge2bea289` 缓存，首次处理即释放并加载新内核，无需卸载重装。
+- 仓库版本 `1.2 → 1.3`（`versionName 1.3` / `versionCode 5`）；三档 `--tier` / `--dedup` 预设表、去重复帧显式开关与 PTS 精度/分段交付校验同步合入。
+
+### 1.2
+
+- 并行分段、流式并合、回封音轨与 `minterpolate` 兜底路径；Android 10+ 走 MediaStore 落盘相册。
+
+## 三档引擎
+
+三档默认都走自研内核 `alhift`，它才是补帧的主体：解码、编码由 ffmpeg 负责，内核在管道中间吃 YUV 帧、吐补好的 YUV 帧。档位差别只在内核里的唯一一份预设表（`native/alh_tiers.h`），App 只传 `--tier=lite|std|pro`、`--dedup=0|1` 与 `ALH_THREADS`。
+
+| 档 | 定位 | 内核路线（预设表版本 7） |
+| --- | --- | --- |
+| Lite | 最快，效果一般 | 3 层自适应金字塔 + 8×8 块匹配（粗层半径 6、最细层 2）；双线性矢量 + 残差门控 + 紧凑细线重采样；不建反向场、不做变分细化与遮挡 |
+| Standard | 速度与画质均衡（普通） | 4 层金字塔 + 多尺度双向稠密光流（DIS）+ 像素级平滑 + 对称逆向采样；反向场候选 + 遮挡/叠化/细线/静态保护 + 去重复帧 |
+| Pro | 最慢，质量优先 | 6 层全分辨率鲁棒 Census 变分 + 边缘引导 + 分层遮挡与软投影 + 光照/曝光补偿；细线紧凑覆盖积分与静止区保护 |
+
+FFmpeg 的 `minterpolate` 只作为兜底：当前架构没有内核二进制，或者某一段用内核跑失败、需要重跑时才会启用（重跑时也不会退回 Lite 的语义，只是换一条保证能出片的路径）。兜底路径的工作模式选 MCI（运动补偿插值），默认 `me_mode=bilat`：
 
 ```
 mi_mode=mci:mc_mode=aobmc:me_mode=bilat:me=epzs:search_param=32
 :mb_size=16:vsbmc=1:scd=fdiff:scd_threshold=8
 ```
 
-一帧插值分四步。先在前后两个关键帧之间按 16×16 宏块做双向运动搜索（`epzs`，搜索半径 32），得到每块的前向/后向运动矢量；`aobmc` 用相邻块的运动矢量做重叠补偿，把块边界抹平；`bilat` 决定中间帧每个像素取哪个时间位置的运动矢量，比 `bidir` 少一半匹配开销；最后 `scd=fdiff` 盯帧差，突跳就整帧退回混合，避免场景切换时撕裂。
-
-为什么选 `bilat` 而不是默认的 `bidir`，是量出来的。720p、30→60、60 帧真值的对照：
+为什么兜底路径选 `bilat` 而不是默认的 `bidir`，是量出来的。720p、30→60、60 帧真值的对照（仅描述 `minterpolate` 兜底路径）：
 
 | 模式 | 耗时 | SSIM | PSNR |
 | --- | --- | --- | --- |
@@ -28,181 +50,108 @@ mi_mode=mci:mc_mode=aobmc:me_mode=bilat:me=epzs:search_param=32
 | mci bidir | 6466 ms | 0.9883 | 36.94 |
 | mci bilat | 3855 ms | 0.9875 | 36.80 |
 
-SSIM 少 0.0008，时间少 40%。4× 的差距更大：bidir 8214 ms / 0.9692，bilat 5225 ms / 0.9768，又快又好。所以默认走 `bilat`，`search_param` 保持 32。
+SSIM 少 0.0008，时间少 40%。4× 的差距更大：bidir 8214 ms / 0.9692，bilat 5225 ms / 0.9768，又快又好。所以兜底路径默认走 `bilat`，`search_param` 保持 32。
 
-### 并行只能靠多进程
+## 管线与并行
 
-`minterpolate` 自己基本不吃多线程。同一段 720p 素材，`-threads 1` 跑 10148 ms，`-threads 8` 跑 9602 ms，八倍的线程只换来 5%。所以想快，只能把视频切成几段，起几个 ffmpeg 同时跑。
-
-切法按时间轴，不按帧数：
-
-```
-s0 = dur * i / N
-s1 = dur * (i + 1) / N
-本段输出帧数 = round(s1 * outFps) - round(s0 * outFps)
-```
-
-按帧数切会因为源帧率取整而整体错位，一错就表现为「时长变短、画面变快」。
-
-每段的命令里有两处容易踩的坑，都是实测踩出来的：
-
-- 时间戳用滤镜级偏移 `setpts=PTS-STARTPTS+F0/(fps*TB)`，不用 muxer 的 `-output_ts_offset`。后者会让第一段从 0.033333 s 起步、段边界重复一帧，600 帧的片子只剩 9.9667 s。
-- 去掉 `-r outFps`，加 `-bf 0`。`minterpolate` 已经定好输出帧率，再给 `-r` 会为时间空洞补帧；有 B 帧时，TS 会把首帧时间戳按重排延迟抬起，各段抬的量还不一样，拼起来就错位。
-
-### 段文件与并合
-
-段文件写 `mpegts`（`c000.ts`、`c001.ts`…），不用 mp4。TS 可以按字节直接接起来，省掉一次 concat 解封装。试过 `-f h264` 裸流，600 帧的东西 remux 之后只剩 598 帧，H.264 解复用器在 SPS 重复处丢帧，弃用。
-
-并合是流式的。`Assembler` 用 `TreeMap` 存已完成的段，只把 `next` 序号那一段追加进 `acc.ts`，追加完立刻删掉段文件。所以任何一个时刻，盘上只有「已并合的部分」加「正在跑的几段」，不需要攒齐全片再拼。
-
-### 并发数怎么定
-
-单路内存预算按 1080p ≈ 790 MB 估：`250 + 260 × 百万像素`。再用可用内存的 35% 去除，得到能开几路：
-
-```
-workers = min(段数, 可用内存 × 0.35 / 单路预算)
-segments = max(workers, ceil(时长 / 30))
-```
-
-段数和并发是分开的。段数按 20 秒一段切，可以远多于并发，这样每一段结束就能立刻还掉内存和磁盘。1080p 长片在有 5 GB 可用内存的机器上开 2 到 3 路，2K 素材一路要 1.2 GB，通常只开得动 2 路。
-
-宽高不是 16 的整数倍时不要补边。我试过 `pad` 到 16 的倍数再 `crop` 回来，在 1080×1620 上 6 段挂 5 段，退出码 139；`pad=1080:1620`（原尺寸空操作）也崩。结论是 `pad` 和 `minterpolate` 一起用就会踩坏内存，跟宽高对不齐没关系，所以这条链上不补边，直接按原始尺寸算。
-
-### 时间戳
-
-每段前面加 `-ss` 只是裁剪，时间戳必须重建，否则段与段之间会归零，播放器上就是每秒抖一下。做法是算完之后 `setpts=N/(输出帧率*TB) + 首帧序号/(输出帧率*TB)`，按帧序号硬算，不用 `PTS-STARTPTS` 加偏移（那个写法下片尾克隆帧的时间戳会被拉开，实测出现过 0.075 s 的毛刺间隔）。
-
-### 失败之后
-
-单段失败会自动降级重跑，一级比一级保守：原参数 → `-threads 1` → `-threads 1 -x264-params asm=c -cpuflags 0`。第三级连 ffmpeg 自身的 SIMD 都关掉，慢，但保证能出片。
-
-### 精度核对
-
-10 秒、300 帧、6 段的 2× 测试：输出 600 帧、10.000 s、60/1 fps，音轨 10.000 s。另用 8 位条码在每帧里编上源帧号做逐帧校验，第 2k 个输出帧正好是源第 k 帧，中间没有漂移。
-
-## 自研内核
-
-`app/assets/alh/alhift-<abi>` 是自带的插帧器，单文件 C++17，不依赖推理框架。管线不落盘，三段用 `sh` 管道串起来：
+App 只传档位名、去重开关与线程预算，其余参数由内核里的预设表决定。新内核同时收到旧的数字 `opt` 时只保留 4096（去重）位，其余位忽略，所以正式路径只给 `--tier` + `--dedup`。`ALH_THREADS` 是每路能用的线程数（总核数 / 并发路数，1~16），`ALH_PROF=1` 可选，打开后内核往 stderr 打逐对计时（`prof pair ...`），App 按段求均值收进日志、不影响 `k=` 进度。
 
 ```
 ffmpeg -ss .. -t .. -i src -an -f rawvideo -pix_fmt yuv420p -
-  | alhift - W H N - <倍率> <选项>
-  | ffmpeg -f rawvideo -pix_fmt yuv420p -s WxH -r <输出帧率> -i -
-      -vf trim=end_frame=..,setpts=N/(fps*TB)+F0/(fps*TB)
-      -c:v libx264 -f mpegts -bf 0 out.ts
+  | ALH_THREADS=<线程预算> alhift - W H 帧数 - <倍率> --tier=lite|std|pro --dedup=0|1
+  | ffmpeg -f rawvideo -pix_fmt yuv420p -s WxH -i -
+      -vf "tpad=stop_mode=clone:stop_duration=1,trim=end_frame=..,setpts=N/(fps*TB)+F0/(fps*TB)"
+      -c:v libx264 -crf 19 -pix_fmt yuv420p -progress pipe:1 -nostats -f mpegts out.ts
 ```
 
-下拉是三列，每列按版本堆叠：
+- **并行**：按时间轴切段（每段约 20 秒，段数可远多于并发），起多路 `ffmpeg | alhift | ffmpeg` 同时跑；并发数按核数、可用内存与倍率收紧，线程预算 `ALH_THREADS` 避免每路各抢满核。
+- **流式并合**：段文件写 `mpegts`，按序号把完成的段字节追加到 `acc.ts`，追加完立刻删段文件，不需要攒齐全片或二次编码。
+- **编码端 `tpad + trim`**：源片尾或 VFR 让内核少读几帧时用克隆补齐再裁到计划帧数，段与段之间不会缺帧。
+- **时间戳**：按帧序号重建 `setpts=N/(fps*TB)+F0/(fps*TB)`，并加 `-bf 0`、不再额外传 `-r outFps`，避免段边界重复帧或时间戳空洞。
+- **音轨**：回封优先 `-c:a copy`，失败重试 AAC 160k，再失败输出无音轨；绝不加 `-shortest`，源音轨短一截不会把画面截掉。
+- **失败重试**：单段内核失败时，这一段改用 ffmpeg `minterpolate` 兜底，内部再逐级保守（原参数 → `-threads 1` → 禁 SIMD → `fps` 复制帧），不会把整片降档或中断。
 
-| 档 | 定位 | 内核配置（同一套块匹配内核，只调三个旋钮） |
-| --- | --- | --- |
-| Lite | 最快 | 最细层搜索半径 6，块内 8×8，亚像素精修 |
-| Standard | 均衡 | 半径 8 + 反向场候选 + 亚像素精修 |
-| Pro | 最佳画质 | 匹配窗外扩 6 像素 + 5×5 邻块 OBMC 宽 tent 合成 + 时域初值（带门控），耗时约为标准档三倍 |
+## 自研内核（R4 `alhift-4.3+gdf9cd622+abi2`）
 
-三档共用一路代码：金字塔 + 块匹配 + 亚像素精修 + 遮挡/可见性合成。差别只在搜索半径、匹配窗、是否开反向候选与可见性，所以质量与耗时是单调的，不会出现「换了档反而更差」。
+`app/assets/alh/alhift-<abi>` 是自带的插帧器，单文件 C++17，不依赖推理框架，不加载任何模型权重。源码、预设表与测试在 [native/](native/)：
 
-### Standard：块匹配
+| 组件 | 内容 |
+| --- | --- |
+| `native/alhift.cpp` | 内核本体：金字塔、块匹配、稠密流、变分细化、边缘引导、合成与 C ABI |
+| `native/alh_flow_dis.h` | 多尺度双向 DIS 稠密光流 + 像素级平滑 |
+| `native/alh_flow_v4.h` | 全分辨率鲁棒 Census 变分、相机/分层几何与遮挡软投影 |
+| `native/alh_v3.h` / `native/alh_tiers.h` | 块匹配基础、三档唯一预设表与指纹计算 |
+| `native/alhift_cli.cpp` / `native/alhift_lib.cpp` | CLI 入口与库模式便捷封装 |
+| `native/tests/kernel_unit.cpp` | C ABI / 去重 / 合成边界 / 并发单元测试 |
 
-1. 2×2 盒采样建 3 到 4 层金字塔，每层做 8×8 块匹配，粗层搜索半径 8，往下收到 2，最细层 8，两遍搜索。
-2. 代价用块外扩 2 像素的重叠窗 SAD 归一化，再加 `pen × (|dx|+|dy|)` 的矢量幅度惩罚；`pen` 按首帧的噪声水平自动定，噪点重罚会让场退回零矢量，画面反而更糊。
-3. 场上采样后做 3×3 分量中值，去掉孤立错矢量；合成按匹配代价算可信度，`p0/p1` 双向双线性取点后加权。
-4. 场景切换按帧间平均差判定，硬切处直接复制当前帧，不强行插过渡。
-5. 去重复帧：相邻帧按 4 像素采样算平均绝对差，小于 0.8 判为重复，直接复制当前帧，跳过一次估计。
+### 三档路线
 
-### Standard v2：低分辨率稠密流
+1. **Lite（极速）**：最粗层穷举 + 细层预测式搜索的 8×8 块匹配，3 层自适应金字塔（小运动自动减层），双线性矢量 + 残差门控合成，紧凑细线重采样，不建反向场、不做变分细化与遮挡。
+2. **Standard（普通多尺度稠密光流）**：4 层金字塔上跑双向 DIS 稠密光流，像素级平滑后做对称逆向采样；反向场候选、对称可见性、叠化检测、细线/静态保护与去重复帧，速度与画质均衡。
+3. **Pro（全分辨率鲁棒变分与遮挡软投影）**：全分辨率 Census 鲁棒变分精修 + 边缘引导，估计相机/相似变换与前景层，按层做遮挡判定与软投影合成，加入光照/曝光补偿、细线紧凑覆盖积分与静止区保护；最慢，复杂运动、视差与遮挡场景更稳。
 
-运动场不在全分辨率上逐块解，而是先把两帧缩到短边 250（短边 ≥900 时用 400），在那一层跑逐像素 Gauss-Newton 迭代（每轮 [1 2 1] 平滑）求连续流场，再放大回全分辨率；块匹配的结果同时留一份作为候选，每个像素按两端残差挑更准的那个。场是逐像素连续的，没有"一块一个矢量"的方格。
+### 参数与行为契约
 
-耗时主要在解流场的尺度上，所以画面越大越省：720p 上与 Standard v1 基本同速，1080p 以上更快。画质与 Standard v1 基本持平，纹理极稀疏处会略软。
+- 三档指纹由 `alh_tiers.h` 的整数预设表做 FNV-1a：`lite=0x233EE8B6` / `std=0x9CC86F28` / `pro=0xC241053F`（算法表版本 7，ABI 版本 2）。
+- 13 个 C ABI 导出（含 `alh_set_flags`）；Android `.so` 的 `NEEDED` 仅 `libm.so liblog.so libdl.so libc.so`。
+- 去重复帧三档预设默认开启，阈值随噪声自适应；界面开关映射到 `--dedup=0|1`，关闭时跳过重复对估计。
+- 场景切换/叠化：硬切整对复制，叠化线性混合；极静区退化保护避免相位差沸腾。
+- 尺寸异常（奇数宽高）直接拒收，由调用方整片改走 ffmpeg 兜底。
 
-### Pro v1：质量优先
+### 实测与验收（Windows 主机 CLI / 隔离测试）
 
-Pro 不在速度上做取舍：匹配窗从 2 像素外扩到 6（代价函数看到更大邻域，梯度退化处不再乱给矢量），块边界不再一刀切，而是把 5×5 邻块共 25 个块的矢量按 32 像素宽的 tent 权重叠起来重新归一化——这一步专门消掉 1px 细线上的台阶与 X 形拉链纹；最粗层用上一对帧的场当初值，但只在上一场平均运动小于 2 像素时才启用（不加这个门，1080p 会掉 0.009）。代价约为标准档三倍。
+| 项 | 结果 |
+| --- | --- |
+| 110 帧独立业界光流横评全量 mSSIM | **Standard 0.8884 / Pro 0.8921**（OpenCV `DIS_HQ+occ` 0.8605，旧版 v3 0.8345） |
+| 248 对去重三档核验 | TP=90 / FP=0 / FN=0 / TN=158；`--dedup=0` 零事件 |
+| 原版 20 项行为契约 | 20/0 全绿 |
+| 1080p Pro 峰值内存 | 174 MB |
+| R4 1080p 3× 主机耗时（4 线程） | Standard 1110.86 ms/对，Pro 2245.38 ms/对 |
+| 内置 `--selftest` 360p PSNR / SSIM | Lite 30.5390 / 0.958242 · Std 33.6113 / 0.979712 · Pro 34.1053 / 0.980865 |
+| 内置 `--selftest` 720p PSNR / SSIM | Lite 31.6342 / 0.965046 · Std 33.7047 / 0.978734 · Pro 34.2704 / 0.979820 |
+| 标量 vs SIMD | 三档输出逐字节一致 |
 
-代价函数里的「重叠窗」是关键：同样大小的块，只比块内像素时平坦区几乎无从区分，矢量会在相邻几块之间来回跳；窗一大，纹理缺失处的匹配被邻域约束住，场就稳了。
-
-### 内部档：逐像素稠密光流（未在界面开放）
-
-另有一条实验路线，不按块找匹配，逐像素解运动场。当前分数不及 Pro v1，仅在源码里保留：
-
-1. 自建 6 层金字塔（`down2` 盒降采样），从最粗层开始；
-2. 每层做三遍 patch 逆向搜索（patch 16/12/8，步长减半、位移上限 2.0/1.5/1.0），块内累积 `gxx,gxy,gyy,bx,by` 解 2×2 正规方程，梯度退化的平坦块（`det < 1e-2·n`）直接跳过；
-3. 每层再跑变分细化（逐像素 Gauss-Newton + [1 2 1] 平滑，最细层平滑系数 0.35、迭代 3 次）；
-4. 反向再解一遍得到 `G`，用 `|F(p) + G(p+F(p))| > 1.5` 判遮挡，遮挡像素按时间就近取单侧颜色，避免两帧幽灵叠在一起。
-
-实测（只比插值帧 SSIM，模拟器 x86_64）：
-
-| 素材 | Standard v1 | Standard v2 | Pro v1 |
-| --- | --- | --- | --- |
-| foreman 352×288 实拍 15→30 | 0.9486 | 0.9472 | **0.9518** |
-| 720p 合成 30→60 | 0.9810 | 0.9824 | **0.9828** |
-| 30 对帧耗时（720p） | 10.2 s | 10.1 s | 19.9 s |
-
-结论写在数据里：这条路的场逐像素连续、没有方格，实测位移恢复精度到 0.17px；但 SSIM 比 Pro v1 低一档，所以没有放到界面上。
-
-### 自检：这套流场到底是不是逐像素光流
-
-光看着像不算数，直接把它解出来的场导出来量。
-
-用已知位移的合成对（高斯模糊噪声纹理 320×240，`cv2.warpAffine` 做真亚像素平移）跑 `Pro v2`，`ALH_FLOWDUMP` 导出首对帧的逐像素 `(u,v)`：
-
-| 真值位移 | 恢复的 u | 恢复的 v | 平均误差 | 场标准差 | 非整数值占比 |
-| --- | --- | --- | --- | --- | --- |
-| (0.4, 0.3) | 0.422 | 0.345 | 0.066 px | 0.108 | 99.9% |
-| (1.6, −0.7) | 1.576 | −0.657 | 0.068 px | 0.109 | 99.9% |
-| (3.4, −1.8) | 3.424 | −1.748 | 0.076 px | 0.105 | 99.9% |
-| (−2.5, 4.1) | −2.503 | 4.139 | 0.042 px | 0.099 | 100% |
-| (7.3, 2.2) | 5.513 | 1.644 | 2.342 px | 1.628 | 89.1% |
-
-两个结论都在数据里：
-
-- 场是逐像素连续的：99.9% 的取值不是整数，相邻像素差约 0.06 px；按 8×8 切块算块内方差，占全图方差的 88%（块匹配会是接近 0 的整数阶跃）。
-- 短板是大位移：3.4 px 以内误差不到 0.08 px，到 7.3 px 就掉到 2.3 px。块匹配在全分辨率搜 ±8，这条链每轮只走 2 px，靠金字塔补，快速运动就容易欠估。
-
-单独当命令行工具用的接口见 [native/README.md](native/README.md)。
-
-### 实测
-
-真值素材上只算插值帧（不含复制帧），模拟器 x86_64：
-
-| 素材 | Lite | Standard v1 | Standard v2 | Pro |
-| --- | --- | --- | --- | --- |
-| foreman 352×288 实拍 15→30 | 0.9486 | 0.9486 | 0.9472 | **0.9518** |
-| 720p 合成 30→60 | 0.9864 | 0.9810 | 0.9824 | **0.9828** |
-| 720p 30 对帧耗时 | — | 10.2 s | 10.1 s | 19.9 s |
-
-Lite 在 720p 上的分数看着高，是因为合成素材的运动比较规整；换到实拍片，块匹配和稠密流的稳定性明显更好。低分辨率（短边 360 以下）Lite 会退化成两帧对半混合，这一档选 Standard 或 Pro。
-
-Pro 某一段跑不动时会自动退到 Standard 出片，不让任务整体失败。
+Windows 主机数字只作对照；Android 真机/模拟器上的端到端帧数、帧率、时长、PTS 与音画同步见构建验证记录。
 
 ## 功能
 
 | 项 | 说明 |
 | --- | --- |
-| 输入 | MP4 / MOV / MKV 等 ffmpeg 能解的容器，横竖屏都行（按 rotation 元数据交换宽高） |
+| 输入 | MP4 / MOV / MKV 等 ffmpeg 能解的容器，横竖屏都行（按 rotation 元数据交换宽高）；奇数宽高时内核拒收，整片改走 ffmpeg 路径 |
 | 倍率 | 2× / 3× / 4×，输出帧率 = 源帧率 × 倍率 |
-| 音轨 | 优先 `-c:a copy`；失败重试 AAC 160k；再失败输出无音轨。绝不加 `-shortest`，源音轨短一截不会把画面截掉 |
-| 输出 | `Movies/ALH Frame/ALHFrame_<时间戳>_<倍率>x.mp4`，H.264 High，CRF 19，yuv420p，`+faststart` |
+| 引擎 | Lite 极速 / Standard 普通多尺度稠密光流 / Pro 全分辨率鲁棒变分与遮挡软投影，界面下拉切换并记住选择 |
+| 去重复帧 | 三档默认开启，阈值随噪声自适应；界面开关会传 `--dedup=0|1` 真正关掉 |
+| 音轨 | 优先 `-c:a copy`；失败重试 AAC 160k；再失败输出无音轨。绝不加 `-shortest` |
+| 输出 | `Movies/ALH Frame/ALHFrame_<时间戳>_<倍率>x.mp4`，H.264 High，CRF 19，yuv420p，`+faststart`；Android 10+ 走 MediaStore |
 | 进度 | 逐帧显示「第 N / 总数 帧」，多路并发时按已完成帧数累计 |
-| 日志 | 右上角「日志」，滚动保留最近 5 MB，可复制、可清空 |
-| 引擎 | `ALH Frame Lite` 走 ffmpeg `minterpolate`；`ALH Frame Standard` 走自研块匹配内核；`ALH Frame Pro` 是同一个内核的全质量配置（宽窗 + 多邻块 OBMC + 时域初值）|
-| 去重复帧 | Standard / Pro 可用，阈值随画面噪声自适应（`1.6σ`，钳 0.8–8），判为重复即复制当前帧，省掉一次运动估计 |
+| 日志 | 右上角「日志」，滚动保留最近 5 MB，可复制、可清空；长按「日志」可切换内核分段计时（`ALH_PROF=1`） |
+| 兜底 | 没有内核或某段内核失败时才改走 ffmpeg `minterpolate`，并在完成页/日志注明实际路径，不静默降档 |
 
 ## 构建
 
 不用 Gradle，链路是 `aapt2 → javac → d8 → zipalign → apksigner`：
 
 ```bash
-./build.sh          # 产物：build/ALHFrame-1.2.apk
+export ALH_SDK=/path/to/android-sdk-root     # 含 build-tools/35.0.0 与 platforms/android-33
+export ALH_JAVA=/path/to/jdk-21/bin
+export ALH_KS=/path/to/keystore.jks           # 正式签名密钥，不入库
+export ALH_KS_PASS=********
+export ALH_KS_KEY_PASS=********
+export ALH_KS_ALIAS=alhframe
+bash build.sh                                 # 产物：build/ALHFrame-1.3.apk
 ```
 
-依赖都在 `tools/`：JDK 21、Android SDK build-tools 35.0.0、platforms/android-33。中间文件写 `build/.tmp`，脚本结束自动清掉，`build/` 里只留签名好的 APK。
+依赖：JDK 21、Android SDK Build-Tools 35.0.0、Platform android-33；`app/assets/ff/ffmpeg`（静态 ffmpeg 9.0.2，见 `app/assets/ff/README.md`）与 `app/assets/alh/alhift-<abi>`（由 `native/build.ps1` 产出并从 `native/dist/android-cli/<abi>/alhift` 复制）不入库。签名统一走 `ALH_KS` / `ALH_KS_PASS` 环境变量，仓库不保存 keystore 或口令。
 
-两个坑记一下：
+### 测试
 
-- `ROOT` 要用 `pwd -W` 取成 Windows 路径，否则 javac 把 `/d/deep/...` 当相对路径，报「找不到文件」。
-- d8 必须用 build-tools 35.0.0。33.0.2 带的 R8 3.3.20 碰到含匿名内部类的 class 会抛 `NullPointerException: Cannot invoke "String.length()" because "<parameter1>" is null`。
+```bash
+# 编译 app/src + app/test 并运行 EnginePipelineTest
+javac -encoding UTF-8 -source 8 -target 8 -cp $ANDROID_JAR -d /tmp/alh-test $(find app/src app/test -name '*.java')
+java -cp /tmp/alh-test:$ANDROID_JAR com.alh.frame.EnginePipelineTest
+```
+
+`EnginePipelineTest` 覆盖档位参数映射、分段切帧、内核输入帧数、PTS 精度与回退、内核版本缓存/旧缓存淘汰、分段交付校验与 UI 帧数口径等 5468 项断言。
 
 ## 工程结构
 
@@ -217,24 +166,32 @@ app/
     Bar.java                      自绘进度条
     Sheet.java                    底部面板（错误详情 / 日志 / 条款）
     Terms.java                    免责声明文本与同意状态
-    Pro.java                      自研内核落地到 files/bin/alhift
+    Pro.java                      自研内核落地到 files/bin/alhift，按 build-tag 校验并淘汰旧缓存
+  test/com/alh/frame/
+    EnginePipelineTest.java       纯 JVM 管线回归测试（无 Android 运行时依赖）
   res/                            自适应图标与颜色
-  assets/ff/ffmpeg                39 MB 静态 ffmpeg（GPLv3，见 docs/THIRD-PARTY.md）
-  assets/alh/alhift-*             自研内核二进制（arm64-v8a / x86_64）
-native/alhift.cpp                 自研内核源码，可独立编译使用（见 native/README.md）
-docs/算法说明.md                  管线、参数、耗时拆解
-docs/THIRD-PARTY.md               第三方组件与许可
-tools/                            图标、界面预览的生成脚本
-build/ALHFrame-1.2.apk
+  assets/ff/ffmpeg                39 MB 静态 ffmpeg，不入库
+  assets/alh/alhift-*             自研内核 CLI，不入库（说明见 assets/alh/README.md）
+native/
+  alhift.cpp / alhift_cli.cpp / alhift_lib.cpp
+  alh_api.h / alh_engine.h / alh_tiers.h / alh_simd.h
+  alh_v3.h / alh_flow_dis.h / alh_flow_v4.h
+  tests/                          kernel_unit.cpp 与 ABI 文档
+  build.ps1                       三 ABI 与 Windows CLI 构建
+  dist/                           构建产物（不入库，BUILD.txt 记录版本/导出/依赖）
+docs/                             构建、第三方许可与算法说明
+tools/bench/                      基准工具与基线报告
+tools/dedup_eval/                 去重与行为契约评测工具
+build.sh                          无 Gradle 打包脚本
 ```
 
 ## 安装
 
 ```bash
-adb install -r build/ALHFrame-1.2.apk
+adb install -r build/ALHFrame-1.3.apk
 ```
 
-签名证书 SHA-256 是 `0c38ea…`，与任何旧版本都不同，装之前先卸载旧包，否则报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。
+当前签名证书 SHA-256 为 `06f45f6712b4f586f99a64b792d9092f657e21eabcdf048b33446fd193ae3d1a`（与旧桌面 1.3 包相同，可直接覆盖升级并刷新内核缓存）；更早版本若签名不同，需先卸载旧包，否则报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。
 
 ## 临时文件与磁盘
 
@@ -247,28 +204,7 @@ adb install -r build/ALHFrame-1.2.apk
 | 累加流 `acc.ts` | `cache/alhframe/` | ≈ 成品 | 封装落盘后整目录删 |
 | 成品 | `cache/alhframe/` → 相册 | ≈ 成品 | 拷进相册后删缓存副本 |
 
-峰值是「累加流 + 成品」两份，再加一份源副本。100 分钟的 2K 片子约 26 GB，比攒齐全片再拼仍然省十几 GB。
-
-开工前会按 `成品 × 2 + 源大小 + 96 MB` 查缓存分区，不够就直说「存储空间不足」，给出预计值和可用值，不会跑到一半把盘塞满。日志里留一行 `disk` 记着源大小、峰值估算和可用空间。
-
-## 图标
-
-`tools/make_icon.py` 出全套：`#0B0F14` 底加纯白像素字 AF。字形是手写位图，A 5×7 格、F 4×7 格，字距 1 格，笔画只占 1 格。所有密度都按整数倍格子硬画，不缩放，边缘永远是直角。
-
-| 密度 | 传统图标 | 格子 | 字形宽 | 自适应前景 | 格子 | 字形宽 |
-| --- | --- | --- | --- | --- | --- | --- |
-| mdpi | 48 px | 2 | 20 px | 108 px | 5 | 50 px |
-| hdpi | 72 px | 3 | 30 px | 162 px | 7 | 70 px |
-| xhdpi | 96 px | 4 | 40 px | 216 px | 9 | 90 px |
-| xxhdpi | 144 px | 6 | 60 px | 324 px | 14 | 140 px |
-| xxxhdpi | 192 px | 8 | 80 px | 432 px | 18 | 180 px |
-
-居中按墨迹重心算，不按外框。AF 不对称：A 下部宽，F 右侧只有顶横一道墨，按外框对中整组字会偏左上。脚本数所有实心像素求重心（4.40, 3.10 格，外框中心在 5.00, 3.50 格），压到画布正中，位移取整到像素，所以像素还是对齐的，只是整体往右下挪了 0.6 / 0.4 格。
-
-```bash
-python tools/make_icon.py            # 重出全套图标
-python tools/make_ui_mock.py         # 界面版式预览（需要 Pillow）
-```
+峰值是「累加流 + 成品」两份，再加一份源副本。开工前会按 `成品 × 2 + 源大小 + 96 MB` 查缓存分区，不够就直说「存储空间不足」，不会跑到一半把盘塞满。
 
 ## 已知限制
 
@@ -276,14 +212,13 @@ python tools/make_ui_mock.py         # 界面版式预览（需要 Pillow）
 - 源文件会复制一份到私有缓存，大文件多占一份空间。
 - VFR 源按平均帧率处理，时长有极小偏差。
 - 4× 之后输出帧率部分机型相册不认，比如 30fps × 4 = 120fps，播放器会按 60 播。
-- x86_64 模拟器上引擎跑不起来：APK 里只有一个 arm64 的 ffmpeg。要在模拟器里验证，得自己换一份同版本的 x86_64 二进制。
+- 内置 ffmpeg 为 arm64 静态构建；x86_64 模拟器依赖系统 ARM 转译，速度远慢于真机。
+- 三档上限/质量/耗时均为 Windows 主机 CLI 与私有 Android 14 x86_64 模拟器验证结果；未在实体 arm64 / armeabi-v7a 真机上复测。
 
 ## 许可与第三方
 
-Java 代码 Apache-2.0，见 [LICENSE](LICENSE)。内置的 ffmpeg 是 GPLv3（`--enable-gpl --enable-version3` 加 libx264/libx265），以独立进程方式调用，源码可直接下载：[ffmpeg-9.0.2-source.tar.xz](https://github.com/AlLHHH/ALH-Frame/releases/download/v1.1.0/ffmpeg-9.0.2-source.tar.xz)（12 MB，与官方 tarball 字节一致）。重建步骤、完整 configure 行、各外部库许可证见 [docs/BUILD-SOURCE.md](docs/BUILD-SOURCE.md) 和 [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md)。
+Java 代码 Apache-2.0，见 [LICENSE](LICENSE)。内置的 ffmpeg 是 GPLv3（`--enable-gpl --enable-version3` 加 libx264/libx265），以独立进程方式调用，源码可直接下载：[ffmpeg-9.0.2-source.tar.xz](https://github.com/AlLHHH/ALH-Frame/releases/download/v1.1.0/ffmpeg-9.0.2-source.tar.xz)。重建步骤、完整 configure 行、各外部库许可证见 [docs/BUILD-SOURCE.md](docs/BUILD-SOURCE.md) 和 [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md)。
 
 ## 关键词
 
 补帧 · 插值 · 光流 · 运动补偿 · 视频补帧 · 帧率提升 · 高帧率 · 60fps · 120fps · 安卓 · 手机 · 本地处理 · 离线 · 无需联网 · 视频处理 · ffmpeg · minterpolate · frame interpolation · optical flow · motion compensation · android · offline · h264
-
-GitHub 的 Topics 只接受小写字母、数字和连字符，中文放不进去，所以上面的中文词放在这里给搜索用，Topics 里放的是对应的英文词。

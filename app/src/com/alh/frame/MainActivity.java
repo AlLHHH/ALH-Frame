@@ -62,9 +62,15 @@ public class MainActivity extends Activity {
     TextView tvSub;
     Button btnPick;
     Button btnStart;
-    /** 引擎选择：0 = ALH Frame Lite，1 = ALH Frame Standard。 */
+    /** 档位：0 = Lite 最快 / 1 = Standard 均衡 / 2 = Pro 最慢但画质最好；上次选择会记住。 */
     int engineMode = 0;
-    boolean dedup = false;
+    static final String PREF_TIER = "tier";
+    static final String PREF_PROF = "prof";
+    static final String PREF_DEDUP = "dedup";
+    /** 内核分段计时（ALH_PROF=1）：长按「日志」切换，只影响日志，不影响出片。 */
+    boolean prof;
+    /** 去重复帧：三档预设默认开，可用开关关掉（新内核 --dedup=0，旧内核去掉 opt 的 4096）。 */
+    boolean dedup = true;
     TextView tvEngine;
     TextView tvEngineNote;
     LinearLayout rowDedup;
@@ -113,6 +119,16 @@ public class MainActivity extends Activity {
         root = new ScrollView(this);
         root.setFillViewport(true);
         root.setBackgroundColor(C_BG);
+        // 记住上次选的档位和去重开关：第一次打开是 Lite + 去重开（与预设表一致）。
+        try {
+            engineMode = Engine.clampProfile(
+                    getPreferences(MODE_PRIVATE).getInt(PREF_TIER, Engine.PROFILE_LITE));
+            prof = getPreferences(MODE_PRIVATE).getBoolean(PREF_PROF, false);
+            dedup = getPreferences(MODE_PRIVATE).getBoolean(PREF_DEDUP, true);
+        } catch (Throwable ignored) {
+            engineMode = Engine.PROFILE_LITE;
+            dedup = true;
+        }
         root.addView(buildUi());
         setContentView(root);
 
@@ -161,6 +177,22 @@ public class MainActivity extends Activity {
         btnLog.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 Sheet.log(MainActivity.this);
+            }
+        });
+        // 长按「日志」切换内核分段计时（ALH_PROF=1）：排查性能用，平时保持关闭。
+        btnLog.setOnLongClickListener(new View.OnLongClickListener() {
+            public boolean onLongClick(View v) {
+                if (running) {
+                    return true;
+                }
+                prof = !prof;
+                try {
+                    getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_PROF, prof).apply();
+                } catch (Throwable ignored) {
+                }
+                toast(prof ? "已开启内核分段计时，下个任务的日志会按段多出 prof 平均值"
+                        : "已关闭内核分段计时");
+                return true;
             }
         });
         head.addView(btnLog, new LinearLayout.LayoutParams(-2, -2));
@@ -270,7 +302,7 @@ public class MainActivity extends Activity {
         TextView elabel = text("补帧引擎", 13, C_DIM, false);
         elabel.setLetterSpacing(0.06f);
         erow.addView(elabel, lp(-2, -2, dp(2), 0, dp(12), 0));
-        tvEngine = text(labelOf(0), 15, C_TEXT, false);
+        tvEngine = text(labelOf(engineMode), 15, C_TEXT, false);
         tvEngine.setSingleLine(true);
         tvEngine.setEllipsize(TextUtils.TruncateAt.END);
         tvEngine.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -302,7 +334,9 @@ public class MainActivity extends Activity {
         tvEngineNote.setLineSpacing(dp(2), 1f);
         col.addView(tvEngineNote, lp(-1, -2, dp(2), dp(6), 0, 0));
 
-        // 去重复帧：左右滑动的开关（Lite 档不显示，那个档走 ffmpeg，没有这个功能）
+        // 去重复帧：三档预设里 dedup 都是 1，默认开、阈值随噪声自适应。
+        // 新内核有 --dedup=0|1 显式开关，关掉时跳过重复对估计；旧内核用 opt 的 4096 位。
+        // 三档都支持，所以不再按档位隐藏或置灰。
         rowDedup = new LinearLayout(this);
         rowDedup.setOrientation(LinearLayout.HORIZONTAL);
         rowDedup.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -317,11 +351,15 @@ public class MainActivity extends Activity {
                     return;
                 }
                 dedup = on;
+                try {
+                    getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_DEDUP, dedup).apply();
+                } catch (Throwable ignored) {
+                }
             }
         });
         rowDedup.addView(swDedup, new LinearLayout.LayoutParams(-2, -2));
         col.addView(rowDedup, lp(-1, dp(44), dp(2), dp(2), 0, dp(22)));
-        setEngine(0);
+        setEngine(engineMode);
 
         btnStart = button("开始处理", true);
         btnStart.setOnClickListener(new View.OnClickListener() {
@@ -437,7 +475,14 @@ public class MainActivity extends Activity {
         boxDetail.setVisibility(View.VISIBLE);
         tvRes.setText(i.w + " × " + i.h + " · " + trim(i.durSec) + " 秒");
         tvSrc.setText(trim(i.fps) + " fps · 共 " + i.frames + " 帧");
-        tvDst.setText(trim(i.fps * mult) + " fps · 共 " + (i.frames * mult) + " 帧");
+        // 跟引擎真正用的口径一致：按源帧数 × 倍率出帧（整数倍率，切段也按帧号对齐）。
+        int outFrames = outFrames(i, mult);
+        tvDst.setText(trim(i.fps * mult) + " fps · 共 " + outFrames + " 帧");
+    }
+
+    /** 与 Engine 的计划输出帧数保持同一口径。 */
+    static int outFrames(Engine.Info i, int mult) {
+        return Math.max(1, i.frames * mult);
     }
 
     /** 收起规格表，回到一行提示。 */
@@ -476,9 +521,9 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ 流程
 
-    // 三档，一列一个：Lite 最快 / Standard 均衡 / Pro 最慢但画质最好
+    // 三档，一列一个：Lite 最快（效果一般）/ Standard 均衡 / Pro 最慢但画质最好
     static final String[] ENGINE_TYPES = {"Lite", "Standard", "Pro"};
-    static final String[] ENGINE_HINT = {"速度优先", "均衡", "质量优先"};
+    static final String[] ENGINE_HINT = {"最快", "均衡", "高质量"};
 
     static String labelOf(int code) {
         return "ALH Frame " + ENGINE_TYPES[code];
@@ -530,33 +575,34 @@ public class MainActivity extends Activity {
     }
 
     private void setEngine(int e) {
-        engineMode = e;
+        engineMode = Engine.clampProfile(e);
         if (tvEngine != null) {
-            tvEngine.setText(labelOf(e));
+            tvEngine.setText(labelOf(engineMode));
+        }
+        // 记住这次选择：下次打开沿用，不用每次手动切回去。
+        try {
+            getPreferences(MODE_PRIVATE).edit().putInt(PREF_TIER, engineMode).apply();
+        } catch (Throwable ignored) {
         }
         if (tvEngineNote != null) {
             String note;
-            if (e == 0) {
-                note = "速度优先：块匹配，搜索半径 6、窄匹配窗，单帧耗时最低，适合长视频快速出片。";
-            } else if (e == 1) {
-                note = "均衡：块匹配，搜索半径 8、加宽匹配窗，启用反向场候选、亚像素精修与边缘引导上采样，耗时约为速度优先档的两倍。";
+            if (engineMode == Engine.PROFILE_LITE) {
+                note = "最快：单向分层块匹配 + 双线性矢量 + 残差门控 + 紧凑细线重采样，"
+                        + "极速出片，适合长视频快速预览。";
+            } else if (engineMode == Engine.PROFILE_STD) {
+                note = "均衡：多尺度双向稠密光流（DIS）+ 像素级平滑 + 对称逆向采样 + "
+                        + "细线/静态保护 + 去重复帧，普通片段画质与速度平衡。";
             } else {
-                note = "质量优先：双向稠密光流，整幅运动场在短边 400 上解算、放大后做三轮全分辨率精修，遮挡处按前后向一致性只采信一侧，画面连续、没有块边界，耗时约为均衡档的三到五倍。";
+                note = "质量优先：全分辨率鲁棒 Census 变分 + 边缘引导 + 分层遮挡与软投影 + "
+                        + "光照补偿，最慢，复杂运动、遮挡与旋转场景更稳。";
             }
             tvEngineNote.setText(note);
         }
-        if (rowDedup != null) {
-            // 三档都走自研内核，去重复帧都可用
+        if (rowDedup != null && swDedup != null) {
+            // 三档都走自研内核，去重复帧都有显式开关：任何档位都不隐藏、不置灰。
             rowDedup.setVisibility(View.VISIBLE);
             swDedup.setEnabled(true);
             swDedup.setAlpha(1f);
-        }
-    }
-
-    private void setDedup(boolean on) {
-        dedup = on;
-        if (swDedup != null && swDedup.isOn() != on) {
-            swDedup.setOn(on, true);
         }
     }
 
@@ -640,12 +686,15 @@ public class MainActivity extends Activity {
             public void done(final String path, final int frames, final long ms) {
                 runOnUiThread(new Runnable() {
                     public void run() {
+                        // 落盘后用户能看到本次有多少段真走内核、多少段兜底及原因，避免静默降档。
+                        String pathNote = engine == null ? "" : engine.pathSummary();
                         finishUi();
                         bar.setIndeterminate(false);
                         bar.setProgress(1000);
                         tvStatus.setText("处理完成 · 共 " + frames + " 帧 · 耗时 " + clock(ms));
-                        tvSub.setText("已保存至相册\n" + prettyPath(path));
-                        toast("处理完成，已保存至相册");
+                        tvSub.setText(savedHint(path) + "\n" + prettyPath(path)
+                                + (pathNote.length() == 0 ? "" : "\n" + pathNote));
+                        toast(savedHint(path));
                     }
                 });
             }
@@ -668,6 +717,7 @@ public class MainActivity extends Activity {
                 });
             }
         });
+        engine.profiling(prof);
         engine.start(picked, mult, null, engineMode, dedup);
     }
 
@@ -685,8 +735,9 @@ public class MainActivity extends Activity {
             tvEngine.setTextColor(C_TEXT);
         }
         if (swDedup != null) {
-            swDedup.setEnabled(engineMode != 0);
-            swDedup.setAlpha(engineMode != 0 ? 1f : 0.4f);
+            // 三档都支持去重复帧，跑完恢复可用、不置灰。
+            swDedup.setEnabled(true);
+            swDedup.setAlpha(1f);
         }
         btnCancel.setVisibility(View.GONE);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -896,8 +947,15 @@ public class MainActivity extends Activity {
         return bmp;
     }
 
-    private void errDialog(final String msg, final String detail) {
-        Sheet.error(this, "处理失败", msg, detail);
+    /** 落盘位置不同，文案要跟着变：相册、应用私有导出目录、content:// 三种都要说对。 */
+    static String savedHint(String p) {
+        if (p == null || p.length() == 0) {
+            return "已保存";
+        }
+        if (p.startsWith("content://") || p.indexOf("/Movies/ALH Frame/") >= 0) {
+            return "已保存至相册";
+        }
+        return "已保存到应用目录";
     }
 
     static String prettyPath(String p) {

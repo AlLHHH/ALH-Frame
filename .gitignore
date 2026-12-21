@@ -2,7 +2,12 @@ build/
 *.apk
 *.jks
 *.keystore
+__pycache__/
+*.pyc
 app/assets/ff/ffmpeg
+# 自研内核 CLI（native/build.ps1 产物，复制就位后不入库；README 保留）
+app/assets/alh/alhift-*
+native/dist/
 tools/sdkroot/
 tools/jdk-*/
 *.iml

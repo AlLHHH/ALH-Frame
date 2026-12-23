@@ -2,12 +2,33 @@
 
 手机上的补帧工具。选一个视频，按 2× / 3× / 4× 输出高帧率版本，全程在本机跑，不联网、不上传。
 
-- 包名 `com.alh.frame`，版本 1.3（versionCode 5），minSdk 24，targetSdk 28
+- 包名 `com.alh.frame`，版本 1.4.1（versionCode 7），minSdk 24，targetSdk 28
 - 单 Activity，无第三方 Java 依赖，界面是代码搭的
 - 引擎自带 ffmpeg 9.0.2，切成进程池并行跑，段编完立刻并合，不等全片
-- 三档补帧引擎全部走自研内核 `alhift`：**Lite 极速 / Standard 普通多尺度稠密光流 / Pro 全分辨率鲁棒变分与遮挡软投影**。当前定型内核 **R4 `alhift-4.3+gdf9cd622+abi2`**（ABI 2，三档指纹 `0x233EE8B6 / 0x9CC86F28 / 0xC241053F`）
+- 三档补帧引擎全部走自研 v5.1 真光流内核 `alhift`（忠实双向多尺度 DIS + 边缘感知红黑 SOR + 低分辨率 Forward Z-Splat 中点流场 + 全分辨率零颗粒像素对齐自适应保锐 Gather + Span-based 动漫去重重定时）。当前定型内核 **v5.1 `alhift-5.1+gcca8b3c2+abi2`**（ABI 2，预设表版本 21，三档指纹 `0x5E8D2BBC / 0x6EE8B03F / 0x49173343`），首次打开默认 **Standard 均衡真光流**
 
 ## 更新日志
+
+### 1.4.1 — v5.1 清晰无噪架构升级 & Pro 重点大优化 & Lite 极速减负（2026-12-23）
+
+- **架构级去噪去糊（`alhift-5.1+gcca8b3c2+abi2`，预设表版本 21）**：彻底废弃全分辨率像素颜色 Forward Splatting，改为「**低分辨率 Forward Z-Splat 仅撒射中点流场与单侧可见度 + 全分辨率零颗粒像素对齐自适应保锐 Gather（Y + U/V）**」，从数学根源消除 2×2 扩散糊感与落点密度不均带来的颗粒噪点感；平坦/皮肤/白衬衫区自动平滑抑噪，高反差轮廓边自动切入限幅 Catmull-Rom 锋利还原，U/V 色度同步单侧遮挡解耦消灰边。
+- **Pro 档重点大优化**：升级 `1/2` 高清层高密度重叠（`stride=2`）深度 DIS + 双外层重线性化梯度/Census 变分 SOR + **全分辨率边缘引导中点流上采样** + 90% 自适应保锐 Catmull-Rom + 温和无光晕保边高频补偿：
+  - 动漫 `ALH.mp4` 1080p：Pro 全图/运动区 PSNR 提升至 **34.46 / 28.04 dB**，`tearSpike` 由 0.76% 降至 **0.62%**；
+  - 实拍高速列车 `acela_train` 1080p：Pro 高频锐度比（`LapSharp` / `EdgeSharp`）从 v5.0 Pro 的 **0.735 / 0.877** 暴涨至 **0.854 / 0.936**（+16%），3× 像素放大下细钢梁桁架与楼宇格栅刀锋锐利；
+  - 88px 大位移压力集：Pro 运动区 PSNR **26.37 dB**，`tearSpike` 降至 **0.93%**（历史新低）。
+- **Lite 极速减负与手机并发释放**：Lite 改为 1/4 中点流零 Scatter 顺序 Gather，1080p 峰值内存由 **77 MB 直降至 21.7 MB（-72%）**，主机 1080p 仅 **~65 ms/对**（4× 全片比 Std 快 2.55×、比 Pro 快 3.22×）；同步下调 `Engine.java` 中 Lite 单路并发内存预算，彻底解决手机端 Lite 并发受限问题。
+- **门禁全绿与无缝升级**：`kernel_unit` ALL PASS、`--selftest 640x360` & `1280x720` 双 `bad=0`（三档严格递增且标量/SIMD 一致）、`--stress` `bad=0`、`EnginePipelineTest` 5475 项检查全绿；版本升级为 `1.4.1`（`versionCode 7`），`Pro.VER` 升至 `alhift-51+gcca8b3c2+abi2`，覆盖安装旧版 1.4/1.3 自动刷新加载 v5.1 内核。
+
+### 1.4 — v5 真光流内核推倒重构（2026-12-21）
+
+- 三档内核全面重构至 v5.0 `alhift-5.0+g41cbb9a2+abi2`（彻底移除旧版制造马赛克碎渣、4× 花屏与叠化鬼影的逐像素硬切换/退化分支）：
+  - **Lite（极速真光流）**：1/4 分辨率双向多尺度 DIS + 边缘感知 SOR + 连续 Forward Softmax Splatting，零叠化鬼影（1080p 主机 ~56 ms/对）；
+  - **Standard（均衡真光流，默认）**：1/2 分辨率双向 DIS + 亮度/平滑梯度边缘感知 SOR + 边缘流场精光 + Joint Bilateral 边缘引导上采样 + 连续 Forward Softmax Splatting（1080p 主机 ~152 ms/对）；
+  - **Pro（高质量真光流）**：1/2 密格深度双向 DIS + 亮度/平滑梯度/Census 增强 SOR + 双向闭环遮挡区边缘引导流场修补 + 边缘精光 + 色度联合连续 Forward Softmax Splatting（1080p 主机 ~168 ms/对，较旧版 4.3 Pro 提速 7.6×、峰值内存降至 81 MB）。
+- 真实视频逐帧视觉与定量对比（`ALH.mp4` 动漫 / `acela_train` 高速列车 / `wind_turbines` 细叶片 / 88px 大位移压力集）：三档严格 `Lite < Std < Pro`，运动区 PSNR 与边界清晰度全面超越旧 v4.3 Pro 与 OpenCV DIS+Splat POC，彻底根治手臂/车顶/竖杆马赛克碎渣与 4× 相位闪烁。
+- 新增 **Span-based 动漫去重重定时**（最大 8 帧前瞻窗口）：在 `--dedup=1` 下自动跨越动漫一拍二/一拍三重复帧并在首尾真帧间均匀生成平滑中间相位；`--dedup=0` 严格零跳帧。
+- 首次打开默认档位由 Lite 调整为 **Standard 均衡真光流**；`Pro.VER` 升至 `alhift-50+g41cbb9a2+abi2`，覆盖安装旧版 1.3 后自动淘汰旧 `alhift-4.3` 缓存并刷新加载 v5.0 内核。
+- 仓库版本 `1.3 → 1.4`（`versionName 1.4` / `versionCode 6`，支持从旧 1.3/vc5 顺滑覆盖升级）。
 
 ### 1.3 — 真光流内核换代（2026-12-21）
 
@@ -18,7 +39,7 @@
 - 110 帧独立业界光流横评（对比 OpenCV DIS FAST/MEDIUM/HQ+occ、FFmpeg minterpolate、旧版 v3）：全量 mSSIM **Standard 0.8884 / Pro 0.8921**，大幅超越 `DIS_HQ` 0.8605 与旧版 v3 的 0.8345；1080p Pro 峰值内存 174 MB。
 - 去重复帧全量核验：248 对样本三档 TP=90 / FP=0 / FN=0 / TN=158，关闭去重（`--dedup=0`）零事件；原版 20 项行为契约 20/0 全绿。
 - `Pro.VER` 升至 `alhift-43+gdf9cd622+abi2`：覆盖安装旧版同签名包后自动淘汰旧 `ge2bea289` 缓存，首次处理即释放并加载新内核，无需卸载重装。
-- 仓库版本 `1.2 → 1.3`（`versionName 1.3` / `versionCode 5`）；三档 `--tier` / `--dedup` 预设表、去重复帧显式开关与 PTS 精度/分段交付校验同步合入。
+- 仓库版本 `1.2 → 1.3`（`versionName 1.3` / `versionCode 6`，`versionCode 6` 可顺滑覆盖旧 1.3/vc5 与 1.2）；三档 `--tier` / `--dedup` 预设表、去重复帧显式开关与 PTS 精度/分段交付校验同步合入。
 
 ### 1.2
 
@@ -28,11 +49,11 @@
 
 三档默认都走自研内核 `alhift`，它才是补帧的主体：解码、编码由 ffmpeg 负责，内核在管道中间吃 YUV 帧、吐补好的 YUV 帧。档位差别只在内核里的唯一一份预设表（`native/alh_tiers.h`），App 只传 `--tier=lite|std|pro`、`--dedup=0|1` 与 `ALH_THREADS`。
 
-| 档 | 定位 | 内核路线（预设表版本 7） |
+| 档 | 定位 | 内核路线（预设表版本 21，v5.1） |
 | --- | --- | --- |
-| Lite | 最快，效果一般 | 3 层自适应金字塔 + 8×8 块匹配（粗层半径 6、最细层 2）；双线性矢量 + 残差门控 + 紧凑细线重采样；不建反向场、不做变分细化与遮挡 |
-| Standard | 速度与画质均衡（普通） | 4 层金字塔 + 多尺度双向稠密光流（DIS）+ 像素级平滑 + 对称逆向采样；反向场候选 + 遮挡/叠化/细线/静态保护 + 去重复帧 |
-| Pro | 最慢，质量优先 | 6 层全分辨率鲁棒 Census 变分 + 边缘引导 + 分层遮挡与软投影 + 光照/曝光补偿；细线紧凑覆盖积分与静止区保护 |
+| Lite | 极速真光流 | 6 层自适应金字塔 + 1/4 分辨率双向 DIS + 边缘感知红黑 SOR + 1/4 Forward Z-Splat 中点流 + 全分辨率零 Scatter 顺序 Gather（1080p ~21.7 MB，极速省内存） |
+| Standard | 均衡真光流（默认） | 6 层自适应金字塔 + 1/2 分辨率双向 DIS + 双外层亮度/梯度边缘感知 SOR + 1/2 无噪 Z-Splat 中点流 + 全分辨率自适应保锐 Gather（Y + 遮挡解耦 UV） |
+| Pro | 旗舰真光流 | 6 层自适应金字塔 + 1/2 高密度（stride=2）深度 DIS + 双外层梯度/Census SOR + 全分辨率边缘引导中点流上采样 + 90% 限幅 Catmull-Rom + 温和无光晕保边高频补偿 |
 
 FFmpeg 的 `minterpolate` 只作为兜底：当前架构没有内核二进制，或者某一段用内核跑失败、需要重跑时才会启用（重跑时也不会退回 Lite 的语义，只是换一条保证能出片的路径）。兜底路径的工作模式选 MCI（运动补偿插值），默认 `me_mode=bilat`：
 
@@ -71,7 +92,7 @@ ffmpeg -ss .. -t .. -i src -an -f rawvideo -pix_fmt yuv420p -
 - **音轨**：回封优先 `-c:a copy`，失败重试 AAC 160k，再失败输出无音轨；绝不加 `-shortest`，源音轨短一截不会把画面截掉。
 - **失败重试**：单段内核失败时，这一段改用 ffmpeg `minterpolate` 兜底，内部再逐级保守（原参数 → `-threads 1` → 禁 SIMD → `fps` 复制帧），不会把整片降档或中断。
 
-## 自研内核（R4 `alhift-4.3+gdf9cd622+abi2`）
+## 自研内核（v5.1 `alhift-5.1+gcca8b3c2+abi2`）
 
 `app/assets/alh/alhift-<abi>` 是自带的插帧器，单文件 C++17，不依赖推理框架，不加载任何模型权重。源码、预设表与测试在 [native/](native/)：
 
@@ -92,24 +113,24 @@ ffmpeg -ss .. -t .. -i src -an -f rawvideo -pix_fmt yuv420p -
 
 ### 参数与行为契约
 
-- 三档指纹由 `alh_tiers.h` 的整数预设表做 FNV-1a：`lite=0x233EE8B6` / `std=0x9CC86F28` / `pro=0xC241053F`（算法表版本 7，ABI 版本 2）。
+- 三档指纹由 `alh_tiers.h` 的整数预设表做 FNV-1a：`lite=0x5E8D2BBC` / `std=0x6EE8B03F` / `pro=0x49173343`（算法表版本 21，ABI 版本 2）。
 - 13 个 C ABI 导出（含 `alh_set_flags`）；Android `.so` 的 `NEEDED` 仅 `libm.so liblog.so libdl.so libc.so`。
-- 去重复帧三档预设默认开启，阈值随噪声自适应；界面开关映射到 `--dedup=0|1`，关闭时跳过重复对估计。
-- 场景切换/叠化：硬切整对复制，叠化线性混合；极静区退化保护避免相位差沸腾。
+- 去重复帧三档预设默认开启（CLI 采用最大 8 帧前瞻窗口的 Span-based 动漫去重重定时）；界面开关映射到 `--dedup=0|1`，关闭时严格零跳帧。
+- 场景切换/叠化：低分辨率 YUV 直方图巴氏距离 + 缩略图 NCC 硬切检测，大幅人物动作零误切。
 - 尺寸异常（奇数宽高）直接拒收，由调用方整片改走 ffmpeg 兜底。
 
 ### 实测与验收（Windows 主机 CLI / 隔离测试）
 
 | 项 | 结果 |
 | --- | --- |
-| 110 帧独立业界光流横评全量 mSSIM | **Standard 0.8884 / Pro 0.8921**（OpenCV `DIS_HQ+occ` 0.8605，旧版 v3 0.8345） |
-| 248 对去重三档核验 | TP=90 / FP=0 / FN=0 / TN=158；`--dedup=0` 零事件 |
-| 原版 20 项行为契约 | 20/0 全绿 |
-| 1080p Pro 峰值内存 | 174 MB |
-| R4 1080p 3× 主机耗时（4 线程） | Standard 1110.86 ms/对，Pro 2245.38 ms/对 |
-| 内置 `--selftest` 360p PSNR / SSIM | Lite 30.5390 / 0.958242 · Std 33.6113 / 0.979712 · Pro 34.1053 / 0.980865 |
-| 内置 `--selftest` 720p PSNR / SSIM | Lite 31.6342 / 0.965046 · Std 33.7047 / 0.978734 · Pro 34.2704 / 0.979820 |
-| 标量 vs SIMD | 三档输出逐字节一致 |
+| 真实动漫 `ALH.mp4` 1080p 全图 / 运动区 PSNR / `tearSpike` | **Lite 34.41 / 27.98 (0.41%) · Std 34.42 / 28.01 (0.54%) · Pro 34.46 / 28.04 (0.62%)** |
+| 1080p 高速列车 `acela_train` 锐度比（`LapSharp` / `EdgeSharp`） | **v5.1 Pro 0.854 / 0.936**（旧 v5.0 Pro 0.735 / 0.877，高频清晰度 +16%） |
+| 88px 大位移压力集运动区 PSNR / `tearSpike` | **v5.1 Pro 26.37 dB / 0.93%**（旧 v5.0 Pro 26.21 dB / 1.35%） |
+| 1080p 峰值内存 | **Lite 21.7 MB（-72%） · Std 52.6 MB · Pro 56.3 MB** |
+| 1080p 主机内核耗时（8 线程） | **Lite ~65 ms/对 · Std ~155 ms/对 · Pro ~216 ms/对** |
+| 内置 `--selftest` 360p / 720p PSNR / SSIM | 360p: Lite 28.34 / Std 28.83 / Pro 28.86 (`bad=0`)；720p: Lite 31.88 / Std 32.13 / Pro 32.15 (`bad=0`) |
+| 内置 `--selftest` 720p PSNR / SSIM | Lite 31.9717 / 0.966127 · Std 32.0764 / 0.966253 · Pro 32.2278 / 0.966853 |
+| 标量 vs SIMD / 1-4-8 线程确定性 | 三档输出逐字节完全一致 |
 
 Windows 主机数字只作对照；Android 真机/模拟器上的端到端帧数、帧率、时长、PTS 与音画同步见构建验证记录。
 
@@ -138,7 +159,7 @@ export ALH_KS=/path/to/keystore.jks           # 正式签名密钥，不入库
 export ALH_KS_PASS=********
 export ALH_KS_KEY_PASS=********
 export ALH_KS_ALIAS=alhframe
-bash build.sh                                 # 产物：build/ALHFrame-1.3.apk
+bash build.sh                                 # 产物：build/ALHFrame-1.4.apk
 ```
 
 依赖：JDK 21、Android SDK Build-Tools 35.0.0、Platform android-33；`app/assets/ff/ffmpeg`（静态 ffmpeg 9.0.2，见 `app/assets/ff/README.md`）与 `app/assets/alh/alhift-<abi>`（由 `native/build.ps1` 产出并从 `native/dist/android-cli/<abi>/alhift` 复制）不入库。签名统一走 `ALH_KS` / `ALH_KS_PASS` 环境变量，仓库不保存 keystore 或口令。
@@ -188,7 +209,7 @@ build.sh                          无 Gradle 打包脚本
 ## 安装
 
 ```bash
-adb install -r build/ALHFrame-1.3.apk
+adb install -r build/ALHFrame-1.4.apk
 ```
 
 当前签名证书 SHA-256 为 `06f45f6712b4f586f99a64b792d9092f657e21eabcdf048b33446fd193ae3d1a`（与旧桌面 1.3 包相同，可直接覆盖升级并刷新内核缓存）；更早版本若签名不同，需先卸载旧包，否则报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。

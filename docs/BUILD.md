@@ -4,7 +4,7 @@
 
 ```
 app/
-  AndroidManifest.xml        清单（minSdk 24 / targetSdk 28 / versionCode 5 / versionName 1.3）
+  AndroidManifest.xml        清单（minSdk 24 / targetSdk 28 / versionCode 7 / versionName 1.4.1）
   src/com/alh/frame/         Java 源码，无第三方依赖
     MainActivity.java        界面、选片、进度、日志入口
     Engine.java              分段并行补帧引擎（--tier / --dedup / ALH_THREADS）
@@ -73,7 +73,7 @@ bash build.sh
 bash build.sh
 ```
 
-产物是 `build/ALHFrame-1.3.apk`（已签名；脚本没有「输出 unsigned 包」这条分支）。
+产物是 `build/ALHFrame-1.4.1.apk`（已签名；脚本没有「输出 unsigned 包」这条分支）。
 
 链路共 7 步：
 
@@ -92,9 +92,9 @@ bash build.sh
 ## 内核资产自检
 
 ```bash
-native/dist/win/alhift.exe --build-tag     # alhift-4.3+gdf9cd622+abi2
+native/dist/win/alhift.exe --build-tag     # alhift-5.1+gcca8b3c2+abi2
 native/dist/win/alhift.exe --print-fingerprint
-# lite=0x233EE8B6 std=0x9CC86F28 pro=0xC241053F
+# lite=0x5E8D2BBC std=0x6EE8B03F pro=0x49173343
 ```
 
 三份 Android 内核的 ELF 架构 / `NEEDED` / 内嵌 build tag 的核验命令见
@@ -103,7 +103,7 @@ native/dist/win/alhift.exe --print-fingerprint
 ## 安装
 
 ```bash
-adb install -r build/ALHFrame-1.3.apk
+adb install -r build/ALHFrame-1.4.1.apk
 ```
 
 换签名包的必须先卸载旧版本，否则系统会拒绝覆盖安装。

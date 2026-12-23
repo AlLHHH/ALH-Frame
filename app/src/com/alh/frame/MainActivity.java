@@ -62,8 +62,8 @@ public class MainActivity extends Activity {
     TextView tvSub;
     Button btnPick;
     Button btnStart;
-    /** 档位：0 = Lite 最快 / 1 = Standard 均衡 / 2 = Pro 最慢但画质最好；上次选择会记住。 */
-    int engineMode = 0;
+    /** 档位：0 = Lite 极速真光流 / 1 = Standard 均衡真光流（默认）/ 2 = Pro 高质量真光流；上次选择会记住。 */
+    int engineMode = Engine.PROFILE_STD;
     static final String PREF_TIER = "tier";
     static final String PREF_PROF = "prof";
     static final String PREF_DEDUP = "dedup";
@@ -119,14 +119,14 @@ public class MainActivity extends Activity {
         root = new ScrollView(this);
         root.setFillViewport(true);
         root.setBackgroundColor(C_BG);
-        // 记住上次选的档位和去重开关：第一次打开是 Lite + 去重开（与预设表一致）。
+        // 记住上次选的档位和去重开关：第一次打开默认 Standard 真光流 + 去重开。
         try {
             engineMode = Engine.clampProfile(
-                    getPreferences(MODE_PRIVATE).getInt(PREF_TIER, Engine.PROFILE_LITE));
+                    getPreferences(MODE_PRIVATE).getInt(PREF_TIER, Engine.PROFILE_STD));
             prof = getPreferences(MODE_PRIVATE).getBoolean(PREF_PROF, false);
             dedup = getPreferences(MODE_PRIVATE).getBoolean(PREF_DEDUP, true);
         } catch (Throwable ignored) {
-            engineMode = Engine.PROFILE_LITE;
+            engineMode = Engine.PROFILE_STD;
             dedup = true;
         }
         root.addView(buildUi());
@@ -587,14 +587,14 @@ public class MainActivity extends Activity {
         if (tvEngineNote != null) {
             String note;
             if (engineMode == Engine.PROFILE_LITE) {
-                note = "最快：单向分层块匹配 + 双线性矢量 + 残差门控 + 紧凑细线重采样，"
-                        + "极速出片，适合长视频快速预览。";
+                note = "极速真光流：1/4 分辨率双向 DIS + 边缘感知 SOR + 连续软投影，"
+                        + "无叠化鬼影，适合长视频极速补帧。";
             } else if (engineMode == Engine.PROFILE_STD) {
-                note = "均衡：多尺度双向稠密光流（DIS）+ 像素级平滑 + 对称逆向采样 + "
-                        + "细线/静态保护 + 去重复帧，普通片段画质与速度平衡。";
+                note = "均衡真光流（推荐）：1/2 分辨率双向 DIS + 梯度边缘感知 SOR + 边缘引导上采样 + "
+                        + "连续软投影 + 动漫去重重定时，画质与速度兼顾。";
             } else {
-                note = "质量优先：全分辨率鲁棒 Census 变分 + 边缘引导 + 分层遮挡与软投影 + "
-                        + "光照补偿，最慢，复杂运动、遮挡与旋转场景更稳。";
+                note = "高质量真光流：深度双向 DIS + 梯度/Census 增强 SOR + 双向闭环遮挡流场修补 + "
+                        + "色度联合软投影，复杂大位移、动漫与遮挡场景效果最佳。";
             }
             tvEngineNote.setText(note);
         }

@@ -19,7 +19,7 @@ KS="${ALH_KS:-$APP/alhframe.jks}"
 KS_PASS="${ALH_KS_PASS:-}"
 KS_KEY_PASS="${ALH_KS_KEY_PASS:-$KS_PASS}"
 KS_ALIAS="${ALH_KS_ALIAS:-alhframe}"
-OUT="$BUILD/ALHFrame-1.3.apk"
+OUT="$BUILD/ALHFrame-1.4.1.apk"
 
 rm -rf "$BUILD"
 mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/gen"
@@ -34,9 +34,11 @@ KERNEL_CLI="$ROOT/native/dist/android-cli"
 mkdir -p "$ALH_ASSETS"
 for abi in arm64-v8a armeabi-v7a x86_64; do
   dst="$ALH_ASSETS/alhift-$abi"
-  if [ ! -f "$dst" ] && [ -f "$KERNEL_CLI/$abi/alhift" ]; then
-    cp "$KERNEL_CLI/$abi/alhift" "$dst"
-    echo "  从 native/dist/android-cli/$abi/alhift 复制到 $dst"
+  if [ -f "$KERNEL_CLI/$abi/alhift" ]; then
+    if [ ! -f "$dst" ] || ! cmp -s "$KERNEL_CLI/$abi/alhift" "$dst"; then
+      cp "$KERNEL_CLI/$abi/alhift" "$dst"
+      echo "  从 native/dist/android-cli/$abi/alhift 同步到 $dst"
+    fi
   fi
 done
 for abi in arm64-v8a x86_64; do
@@ -62,8 +64,8 @@ echo "[3/7] aapt2 link"
   --java "$WORK/gen" \
   --min-sdk-version 24 \
   --target-sdk-version 28 \
-  --version-code 5 \
-  --version-name 1.3 \
+  --version-code 7 \
+  --version-name 1.4.1 \
   --auto-add-overlay
 
 echo "[4/7] javac"

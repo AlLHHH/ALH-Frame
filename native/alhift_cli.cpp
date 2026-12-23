@@ -1,4 +1,4 @@
-// ALH Interp 2.0 — CLI 与自检（与内核分开编译，库模式不包含本文件）
+// ALH Interp 5.0 — CLI、Span-based 动漫去重重定时与自检（与内核分开编译，库模式不包含本文件）
 #include "alh_api.h"
 #include "alh_tiers.h"
 #include "alh_engine.h"
@@ -38,33 +38,12 @@ int parse_tier(const char* s) {
     return -1;
 }
 
-// 旧数字 opt → 档位参数覆盖（向后兼容；不传 --tier 时以 Standard 为底）
+// 兼容旧数字 opt（不传 --tier 时按档位粗略映射，并保留去重/硬切位）
 void apply_legacy(AlhTierCfg& t, int opt) {
-    if (t.flow_mode == 4) t.flow_mode = 0;
-    if (opt & 1) { t.subpixel = 1; t.median_mode |= 2; }
-    if (opt & 2) t.temporal_x100 = std::max(t.temporal_x100, 35);
-    if (opt & 16) t.median_mode = 3;
-    if (opt & 32) t.rad_fine = 6;
-    if (opt & 64) t.block = 16;
-    if (opt & 4096) t.dedup = 1;
-    if (opt & 16384) t.visibility = 1;
-    if (opt & 32768) t.obmc = 3;
-    if (opt & 131072) t.reverse_candidate = 1;
+    t.dedup = (opt & 4096) ? 1 : 0;
     if (opt & 262144) t.scene_cut = 1;
-    if (opt & 524288) t.subpixel = 2;
-    if (opt & (1 << 21)) t.visibility = 2;
-    if (opt & (1 << 22)) t.flow_mode = 1;
-    if (opt & (1 << 23)) t.flow_mode = 2;
-    if (opt & (1 << 25)) t.rad_fine = 8;
-    if (opt & (1 << 26)) t.rad_fine = 12;
-    if (opt & (1 << 27)) t.rad_fine = 16;
-    if (opt & (1 << 28)) t.flow_mode = 2;
-    if (opt & (1 << 30)) t.flow_mode = 1;
 }
 
-// 同时给 --tier 与旧位置参数 opt 时，--tier 的预设表优先（见 README）。
-// 旧 opt 里只有“去重复帧”没有别的新入口，必须保留；其余调试位一律忽略，
-// 否则 App 实际发出的 opt 会把 Pro 的 flow_mode=3 覆盖成 1/2，三档全跑偏。
 void apply_dedup_only(AlhTierCfg& t, int opt) {
     t.dedup = (opt & 4096) ? 1 : 0;
 }
@@ -77,7 +56,6 @@ double psnr_luma(const uint8_t* a, const uint8_t* b, int n) {
     return 10.0 * log10(255.0 * 255.0 / mse);
 }
 
-// 8x8 窗口（步长 4）SSIM，只测亮度
 double ssim_luma(const uint8_t* a, const uint8_t* b, int W, int H) {
     const double C1 = (0.01 * 255) * (0.01 * 255);
     const double C2 = (0.03 * 255) * (0.03 * 255);
@@ -119,17 +97,15 @@ void make_frame(uint8_t* buf, int W, int H, float t, float speed) {
             float cx = W * 0.30f + t * W * 0.010f * speed;
             float cy = H * 0.55f + t * H * 0.004f * speed;
             if (fabsf(x - cx) < W * 0.09f && fabsf(yy - cy) < H * 0.13f) {
-                // 多尺度伪随机纹理（24/8/2 px 三种格子）：金字塔每一层都还有结构，
-                // 同时避免单一周期图案在大位移时产生周期混叠
-                float u = x - cx, v = yy - cy;
+                float pu = x - cx, pv = yy - cy;
                 auto hh = [](int ix, int iy) {
                     unsigned h = (unsigned)(ix * 73856093) ^ (unsigned)(iy * 19349663);
                     h ^= h >> 13;
                     return (float)(h & 255u);
                 };
-                float c24 = hh((int)floorf(u / 24.f), (int)floorf(v / 24.f)) - 128.f;
-                float c8 = hh((int)floorf(u / 8.f), (int)floorf(v / 8.f)) - 128.f;
-                float c2 = hh((int)floorf(u / 2.f), (int)floorf(v / 2.f)) - 128.f;
+                float c24 = hh((int)floorf(pu / 24.f), (int)floorf(pv / 24.f)) - 128.f;
+                float c8 = hh((int)floorf(pu / 8.f), (int)floorf(pv / 8.f)) - 128.f;
+                float c2 = hh((int)floorf(pu / 2.f), (int)floorf(pv / 2.f)) - 128.f;
                 val = 165.f + 0.30f * c24 + 0.22f * c8 + 0.12f * c2;
             }
             float lx = W * 0.72f + t * W * 0.006f * speed;
@@ -163,8 +139,8 @@ int run_selftest(int W, int H, int pairs) {
     printf("selftest %dx%d pairs=%d\n", W, H, pairs);
     printf("tier        fingerprint  ms/pair   PSNR     SSIM\n");
     int bad = 0;
-    double previousPsnr=-1.,previousSsim=-1.;
-    const bool qualityGate=speed==1.f && ((W==640 && H==360) || (W==1280 && H==720));
+    double previousPsnr = -1., previousSsim = -1.;
+    const bool qualityGate = speed == 1.f && ((W == 640 && H == 360) || (W == 1280 && H == 720));
     for (int tier = 0; tier < 3; ++tier) {
         AlhConfig cfg{};
         cfg.abi_version = ALH_ABI_VERSION;
@@ -177,23 +153,23 @@ int run_selftest(int W, int H, int pairs) {
         alh::set_verbose(e, false);
         if (tier == 0) fprintf(stderr, "threads=%d\n", alh::threads(e));
         float times[1] = {0.5f};
-        alh::interp(e, ay, au, av, by, bu, bv, 1, times, out.data(), out.size());  // 预热
+        alh::interp(e, ay, au, av, by, bu, bv, 1, times, out.data(), out.size());
         alh::reset(e);
         double t0 = now_ms_cli();
         for (int k = 0; k < pairs; ++k)
             alh::interp(e, ay, au, av, by, bu, bv, 1, times, out.data(), out.size());
         double ms = (now_ms_cli() - t0) / pairs;
-        const double psnr=psnr_luma(out.data(),truth.data(),W*H);
-        const double ssim=ssim_luma(out.data(),truth.data(),W,H);
+        const double psnr = psnr_luma(out.data(), truth.data(), W * H);
+        const double ssim = ssim_luma(out.data(), truth.data(), W, H);
         printf("tier %d %-5s  0x%08X  %7.2f  %7.4f  %.6f\n", tier,
                tier == 0 ? "Lite" : (tier == 1 ? "Std" : "Pro"),
-                alh::fingerprint(tier), ms,psnr,ssim);
-        if (qualityGate && tier && !(psnr>previousPsnr && ssim>previousSsim)) {
+               alh::fingerprint(tier), ms, psnr, ssim);
+        if (qualityGate && tier && !(psnr > previousPsnr && ssim > previousSsim)) {
             printf("FAIL tier %d quality order (PSNR %.6f -> %.6f, SSIM %.8f -> %.8f)\n",
-                   tier,previousPsnr,psnr,previousSsim,ssim);
+                   tier, previousPsnr, psnr, previousSsim, ssim);
             ++bad;
         }
-        previousPsnr=psnr;previousSsim=ssim;
+        previousPsnr = psnr; previousSsim = ssim;
         {
             std::vector<uint8_t> a1(fsz), a2(fsz);
             alh::reset(e);
@@ -213,10 +189,6 @@ int run_selftest(int W, int H, int pairs) {
     return bad ? 1 : 0;
 }
 
-// ------------------------------------------------------------------ 压力自检
-// --stress：把真机最容易踩的边界一次跑完（16×16、非 16 倍数、奇数拒收、
-// 4K 容量/溢出、纯黑/全白/纯灰/高噪点、连续换档/换分辨率/reset、v1 帧数
-// 容量契约、并发多 ctx）。返回 0 全过；非 0 = 失败项数。
 static void stress_frame(uint8_t* buf, int W, int H, float t, int mode) {
     const size_t ysz = (size_t)W * H, csz = (size_t)(W / 2) * (H / 2);
     uint8_t* y = buf;
@@ -296,7 +268,6 @@ static int run_stress() {
         }
     }
 
-    // 非法配置：奇数 / 超大 / 零尺寸 / 坏 ABI
     {
         AlhConfig c{};
         c.abi_version = ALH_ABI_VERSION; c.struct_size = (int)sizeof(AlhConfig);
@@ -305,20 +276,18 @@ static int run_stress() {
         c.width = 16400; c.height = 2;
         if (alh::create(&c)) { printf("FAIL oversize create accepted\n"); ++bad; }
         c.width = 16384; c.height = 16384;
-        if (alh::create(&c)) { printf("FAIL 16384x16384 (>64M pix) accepted\n"); ++bad; }
+        if (alh::create(&c)) { printf("FAIL 16384x16384 accepted\n"); ++bad; }
         c.width = 0; c.height = 0;
         if (alh::create(&c)) { printf("FAIL zero create accepted\n"); ++bad; }
         c.width = 320; c.height = 180; c.abi_version = 99;
         if (alh::create(&c)) { printf("FAIL bad abi accepted\n"); ++bad; }
     }
 
-    // 常规/非 16 倍数/小尺寸，三档
     const int sizes[][2] = {{16,16},{64,48},{322,182},{854,480},{1920,1080}};
     for (auto& s : sizes)
         for (int t = 0; t < 3; ++t)
             bad += stress_cfg_case(s[0], s[1], t, 3, 0, 0, true);
 
-    // 4K：容量按 1 帧跑（Pro 全分辨率最重），并额外验证 200 帧容量被拒
     for (int t = 0; t < 3; ++t)
         bad += stress_cfg_case(3840, 2160, t, 1, 0, 0, true);
     {
@@ -340,7 +309,6 @@ static int run_stress() {
                               b.data(), b.data() + (size_t)W * H, b.data() + (size_t)W * H * 5 / 4,
                               2000000000, nullptr, out.data(), out.size());
         if (rc2 != ALH_ERR_CAP) { printf("FAIL huge n_out rc=%d\n", rc2); ++bad; }
-        // 4K 下 out_cap 峰值：fsz*3 bytes 必须被接受（约 37 MB，手机 64 MB 缓冲）
         std::vector<uint8_t> o3(fsz * 3);
         float t3[3] = {0.25f, 0.5f, 0.75f};
         int rc3 = alh::interp(e, a.data(), a.data() + (size_t)W * H, a.data() + (size_t)W * H * 5 / 4,
@@ -350,7 +318,6 @@ static int run_stress() {
         alh::destroy(e);
     }
 
-    // 纯黑/全白/纯灰/高噪点：三档都不能崩/除零
     for (int t = 0; t < 3; ++t) {
         bad += stress_cfg_case(322, 182, t, 2, 1, 1, false);
         bad += stress_cfg_case(322, 182, t, 2, 2, 2, false);
@@ -359,17 +326,14 @@ static int run_stress() {
         bad += stress_cfg_case(64, 48, t, 2, 1, 2, false);
     }
 
-    // 同一 ctx：换档 0→1→2→0、换分辨率 720p→1080p→360p、reset
     {
         AlhConfig cfg{};
         cfg.abi_version = ALH_ABI_VERSION; cfg.struct_size = (int)sizeof(AlhConfig);
         cfg.tier = 0; cfg.width = 1280; cfg.height = 720;
         alh::Engine* e = alh::create(&cfg);
         alh::set_verbose(e, false);
-        std::vector<uint8_t> a((size_t)1280 * 720 * 3 / 2), b(a.size());
-        stress_frame(a.data(), 1280, 720, 0.f, 0); stress_frame(b.data(), 1280, 720, 1.f, 0);
-        const int seq[][4] = {{0,1280,720,0},{1,1280,720,0},{2,1280,720,0},{0,1280,720,0},
-                              {2,1920,1080,0},{1,360,640,0},{2,1920,1080,0}};
+        const int seq[][3] = {{0,1280,720},{1,1280,720},{2,1280,720},{0,1280,720},
+                              {2,1920,1080},{1,360,640},{2,1920,1080}};
         for (auto& s : seq) {
             cfg.tier = s[0]; cfg.width = s[1]; cfg.height = s[2];
             int rc = alh::reconfigure(e, &cfg);
@@ -402,11 +366,6 @@ static int run_stress() {
         alh::destroy(e);
     }
 
-    // v1 ABI（进程级默认 ctx / out_cap=帧数）不在这里测：
-    // CLI 只链接 alhift.cpp，v1 符号在 alhift_lib.cpp 里，由手机的 libalhift.so
-    // 使用。专项验证见 tools 之外的临时 abi 探针（链接 alhift_lib.cpp）。
-
-    // 并发：4 条独立 ctx（v2 契约：同一 ctx 不并发）
     {
         std::atomic<int> cbad{0};
         std::vector<std::thread> th;
@@ -476,7 +435,7 @@ extern "C" int alh_cli_main(int argc, char** argv) {
                    "       alhift --selftest [W H pairs]\n"
                    "       alhift --stress\n"
                    "env: ALH_THREADS ALH_PROF=1 ALH_SCALAR=1 ALH_SILENT=1\n"
-                   "note: --tier 优先于位置参数 opt；同时给出时 opt 只保留 4096(去重复帧) 位\n");
+                   "note: --dedup=1 启用 Span-based 动漫去重重定时（跨重复帧平滑补帧）\n");
             return 0;
         }
         if (!strcmp(a, "--selftest")) { selftest = true; continue; }
@@ -507,9 +466,6 @@ extern "C" int alh_cli_main(int argc, char** argv) {
     int W = atoi(pos[1]), H = atoi(pos[2]), N = atoi(pos[3]);
     const char* outp = pos[4];
     float mult = pos.size() > 5 ? (float)atof(pos[5]) : 2.0f;
-    // 兼容省略倍率的旧写法：`alhift in W H N out <opt|tier>`。
-    // 6 个位置参数时，第 6 个只可能是倍率；明显不是倍率的（>512 的旧 opt 数字，
-    // 或档位名）按 opt/tier 解释，倍率取默认 2.0，避免把 4096 当 4096 倍。
     if (pos.size() == 6) {
         if (!is_number(pos[5]) && parse_tier(pos[5]) >= 0) {
             tierArg = pos[5];
@@ -528,7 +484,6 @@ extern "C" int alh_cli_main(int argc, char** argv) {
         fprintf(stderr, "bad args: W/H must be even and > 0, N > 0, 1.01 <= mult <= 512\n");
         return 2;
     }
-    // 保证输出相位索引可用 int 表示。
     if ((double)N * (double)mult > 2.0e9) {
         fprintf(stderr, "bad args: N*mult too large\n");
         return 2;
@@ -549,78 +504,134 @@ extern "C" int alh_cli_main(int argc, char** argv) {
     alh::Engine* e = alh::create(&cfg);
     if (!e) { fprintf(stderr, "engine create failed\n"); return 3; }
     alh::set_verbose(e, !silent);
-    if (haveOpt || dedupOverride >= 0) {
-        AlhTierCfg tc = ALH_TIERS[tier];
-        if (!haveOpt) {
-            // 只给了 --dedup/--no-dedup：保留档位预设，单独改去重。
-        } else if (tierArg) {
-            apply_dedup_only(tc, opt);        // --tier 优先，旧 opt 只保留去重位
-        } else {
-            apply_legacy(tc, opt);            // 兼容旧调用：opt 为唯一档位来源
-        }
-        if (dedupOverride >= 0) tc.dedup = dedupOverride;
-        alh::set_tier_config(e, tc);
+
+    AlhTierCfg tc = ALH_TIERS[tier];
+    if (haveOpt) {
+        if (tierArg) apply_dedup_only(tc, opt);
+        else apply_legacy(tc, opt);
     }
+    if (dedupOverride >= 0) tc.dedup = dedupOverride;
+    alh::set_tier_config(e, tc);
+    const bool spanDedup = (tc.dedup != 0);
 
     FILE* fi = (!strcmp(inp, "-")) ? stdin : fopen(inp, "rb");
     FILE* fo = (!strcmp(outp, "-")) ? stdout : fopen(outp, "wb");
     if (!fi || !fo) {
         fprintf(stderr, "open failed\n");
-        if (fi) fclose(fi);
-        if (fo) fclose(fo);
+        if (fi && fi != stdin) fclose(fi);
+        if (fo && fo != stdout) fclose(fo);
         alh::destroy(e);
         return 3;
     }
 
     const size_t ysz = (size_t)W * H, csz = (size_t)(W / 2) * (H / 2), fsz = ysz + 2 * csz;
-    std::vector<uint8_t> fa(fsz), fb(fsz);
-    if (fread(fa.data(), 1, fsz, fi) != fsz) {
+    const int expected = (int)llround((double)N * mult);
+    const size_t batch_limit = std::max<size_t>(1, (64u << 20) / fsz);
+
+    // 预读缓冲：最多前瞻 MAX_SPAN = 8 帧，用于真正的 Span-based 动漫去重重定时
+    // 遇到一拍二 (A, A, B) 或一拍三 (A, A, A, B) 时，跨越整个重复区间在 (A, B) 之间均匀生成全部中间相位；
+    // 若连续 >= 8 帧或直到片尾皆为静止重复帧，则视为真静态画面直接拷贝并计入 dup。
+    constexpr int MAX_SPAN = 8;
+    std::vector<uint8_t> anchor(fsz), nextF(fsz);
+    if (fread(anchor.data(), 1, fsz, fi) != fsz) {
         fprintf(stderr, "need >= 1 frame\n");
         if (fo != stdout) fclose(fo);
-        fclose(fi);
+        if (fi != stdin) fclose(fi);
         alh::destroy(e);
         return 3;
     }
-
+    int nextReadIdx = 1; // 下一张将从 fi 读入的源帧序号 (0..N-1)
     int done = 0;
     int status = 0;
-    const int expected = (int)llround((double)N * mult);
-    const size_t batch_limit = std::max<size_t>(1, (64u << 20) / fsz);
+    int spanRetimed = 0;
+    int staticDupFrames = 0;
     AlhStats prev{};
     std::vector<float> times;
     std::vector<uint8_t> out;
-    for (int k = 0; k < N; ++k) {
-        if (k + 1 < N) {
-            if (fread(fb.data(), 1, fsz, fi) != fsz) { status = 4; break; }
+
+    int k = 0;
+    while (k < N && !status) {
+        int span = 1;
+        bool hasNextUnique = false;
+
+        if (k + 1 >= N) {
+            // 尾帧：自身收尾，保持精确输出帧数
+            nextF = anchor;
+            span = 1;
+            hasNextUnique = false;
         } else {
-            fb = fa;
-        }
-        const uint8_t* y0 = fa.data(); const uint8_t* u0 = y0 + ysz; const uint8_t* v0 = u0 + csz;
-        const uint8_t* y1 = fb.data(); const uint8_t* u1 = y1 + ysz; const uint8_t* v1 = u1 + csz;
-        const double origin = (double)k * mult;
-        int seg0 = std::min(expected, (int)ceil(origin - 1e-7));
-        int seg1 = std::min(expected, (int)ceil((double)(k + 1) * mult - 1e-7));
-        times.clear();
-        for (int gi = seg0; gi < seg1; ++gi) {
-            float t = (float)(((double)gi - origin) / mult);
-            if (t <= 1e-7f) {
-                if (fwrite(fa.data(), 1, fsz, fo) != fsz) { status = 4; break; }
-                ++done;
-            } else {
-                times.push_back(t);
+            // 读取下一张源帧
+            if (fread(nextF.data(), 1, fsz, fi) != fsz) { status = 4; break; }
+            ++nextReadIdx;
+            span = 1;
+            hasNextUnique = true;
+
+            if (spanDedup) {
+                const uint8_t* ay = anchor.data();
+                const uint8_t* au = ay + ysz;
+                const uint8_t* av = au + csz;
+                // 若 nextF 是 anchor 的重复帧，在最多 MAX_SPAN 帧窗口内向前吸收连续重复帧
+                while (alh::is_dup_pair(e, ay, au, av,
+                                        nextF.data(), nextF.data() + ysz, nextF.data() + ysz + csz)) {
+                    if (span >= MAX_SPAN || nextReadIdx >= N) {
+                        // 整段 8 帧（或到片尾）全是静止帧：直接静态拷贝
+                        hasNextUnique = false;
+                        break;
+                    }
+                    if (fread(nextF.data(), 1, fsz, fi) != fsz) { status = 4; break; }
+                    ++nextReadIdx;
+                    ++span;
+                }
+                if (status) break;
             }
         }
-        for (size_t offset = 0; !status && offset < times.size(); offset += batch_limit) {
-            int count = (int)std::min(batch_limit, times.size() - offset);
-            out.resize(fsz * (size_t)count);
-            int rc = alh::interp(e, y0, u0, v0, y1, u1, v1, count, times.data() + offset,
-                                 out.data(), out.size());
-            if (rc != count) { fprintf(stderr, "interp failed rc=%d\n", rc); status = 4; break; }
-            if (fwrite(out.data(), fsz, (size_t)rc, fo) != (size_t)rc) { status = 4; break; }
-            done += rc;
+
+        // 计算本跨度 [k, k + span) 对应的全局输出帧区间 [seg0, seg1)
+        const double origin = (double)k * mult;
+        const double spanSlots = (double)span * mult;
+        const int seg0 = std::min(expected, (int)ceil(origin - 1e-7));
+        const int seg1 = std::min(expected, (int)ceil((double)(k + span) * mult - 1e-7));
+
+        if (!hasNextUnique) {
+            // 真静态停顿或尾帧：直接写出 anchor
+            for (int gi = seg0; gi < seg1; ++gi) {
+                if (fwrite(anchor.data(), 1, fsz, fo) != fsz) { status = 4; break; }
+                ++done;
+                if (gi > seg0) ++staticDupFrames;
+            }
+            if (!status && span > 1 && !silent)
+                fprintf(stderr, "pair dup span=%d\n", span);
+        } else {
+            if (span > 1) {
+                ++spanRetimed;
+                if (!silent) fprintf(stderr, "pair span_retime k=%d span=%d\n", k, span);
+            }
+            times.clear();
+            for (int gi = seg0; gi < seg1; ++gi) {
+                // 跨越整个 span 均匀分布相位 t ∈ (0, 1)，动漫一拍二/一拍三彻底变丝滑！
+                float t = (float)(((double)gi - origin) / spanSlots);
+                if (t <= 1e-7f) {
+                    if (fwrite(anchor.data(), 1, fsz, fo) != fsz) { status = 4; break; }
+                    ++done;
+                } else {
+                    times.push_back(t);
+                }
+            }
+            const uint8_t* y0 = anchor.data(); const uint8_t* u0 = y0 + ysz; const uint8_t* v0 = u0 + csz;
+            const uint8_t* y1 = nextF.data();  const uint8_t* u1 = y1 + ysz; const uint8_t* v1 = u1 + csz;
+            for (size_t offset = 0; !status && offset < times.size(); offset += batch_limit) {
+                int count = (int)std::min(batch_limit, times.size() - offset);
+                out.resize(fsz * (size_t)count);
+                int rc = alh::interp(e, y0, u0, v0, y1, u1, v1, count, times.data() + offset,
+                                     out.data(), out.size());
+                if (rc != count) { fprintf(stderr, "interp failed rc=%d\n", rc); status = 4; break; }
+                if (fwrite(out.data(), fsz, (size_t)rc, fo) != (size_t)rc) { status = 4; break; }
+                done += rc;
+            }
         }
+
         if (status) break;
-        if (!silent) fprintf(stderr, "k=%d\n", k);
+        if (!silent) fprintf(stderr, "k=%d\n", k + span - 1);
         if (prof) {
             const AlhStats* s = alh::stats(e);
             fprintf(stderr, "prof pair match=%.2fms flow=%.2fms synth=%.2fms total=%.2fms\n",
@@ -628,13 +639,18 @@ extern "C" int alh_cli_main(int argc, char** argv) {
                     s->ms_synth - prev.ms_synth, s->ms_total - prev.ms_total);
             prev = *s;
         }
-        fa.swap(fb);
+
+        // 推进锚点：若因达 MAX_SPAN 停止且 nextF 是最后读到的重复帧，需将 k 推进 span 并以 nextF 为新锚点
+        k += span;
+        anchor.swap(nextF);
     }
+
     if (fo != stdout ? fclose(fo) != 0 : fflush(fo) != 0) status = 4;
     if (fi != stdin) fclose(fi);
     const AlhStats* s = alh::stats(e);
-    fprintf(stderr, "wrote %d frames dup=%d cut=%d peak=%lluKB\n",
-            done, s->dup_frames, s->cut_frames, (unsigned long long)(s->peak_bytes / 1024));
+    fprintf(stderr, "wrote %d frames dup=%d cut=%d retime=%d peak=%lluKB\n",
+            done, s->dup_frames + staticDupFrames, s->cut_frames, spanRetimed,
+            (unsigned long long)(s->peak_bytes / 1024));
     alh::destroy(e);
     return status == 0 && done == expected ? 0 : 4;
 }

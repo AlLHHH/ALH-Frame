@@ -289,22 +289,28 @@ public final class EnginePipelineTest {
     }
 
     private static void testKernelVersionCache() {
-        eq(Pro.EXPECTED_TAG, "alhift-4.3+gdf9cd622+abi2", "expected kernel tag");
-        check(Pro.isExpectedTag("alhift-4.3+gdf9cd622+abi2"), "expected tag accepted");
-        check(Pro.isExpectedTag("alhift-4.3+g1234abcd+abi2"), "v4.3 rebuild tag accepted");
+        eq(Pro.EXPECTED_TAG, "alhift-5.1+gcca8b3c2+abi2", "expected kernel tag");
+        check(Pro.isExpectedTag("alhift-5.1+gcca8b3c2+abi2"), "expected v5.1 tag accepted");
+        check(Pro.isExpectedTag("alhift-5.1+g1234abcd+abi2"), "v5.1 rebuild tag accepted");
+        check(!Pro.isExpectedTag("alhift-5.0+g41cbb9a2+abi2"), "old v5.0 tag rejected");
+        check(!Pro.isExpectedTag("alhift-4.3+gdf9cd622+abi2"), "old v4.3 tag rejected");
         check(!Pro.isExpectedTag("alhift-3.0+ge2bea289+abi2"), "old v3 tag rejected");
         check(!Pro.isExpectedTag("alhift-4.0+g9ab0e17e+abi2"), "old v4.0 candidate rejected");
-        check(!Pro.isExpectedTag("alhift-4.3+g1234abcd+abi1"), "wrong abi tag rejected");
+        check(!Pro.isExpectedTag("alhift-5.1+g1234abcd+abi1"), "wrong abi tag rejected");
         check(!Pro.isExpectedTag(null), "null tag rejected");
-        check(Pro.markerMatchesTag(Pro.VER, Pro.EXPECTED_TAG), "marker matches v4.3 tag");
+        check(Pro.markerMatchesTag(Pro.VER, Pro.EXPECTED_TAG), "marker matches v5.1 tag");
+        check(!Pro.markerMatchesTag("alhift-50+g41cbb9a2+abi2", Pro.EXPECTED_TAG), "old v5.0 marker rejected");
+        check(!Pro.markerMatchesTag("alhift-43+gdf9cd622+abi2", Pro.EXPECTED_TAG), "old v4.3 marker rejected");
         check(!Pro.markerMatchesTag("alhift-43+ge2bea289+abi2", Pro.EXPECTED_TAG), "old v3 marker rejected");
         check(!Pro.markerMatchesTag("alhift-30+ge2bea289+abi2", Pro.EXPECTED_TAG), "old v3 marker rejected");
         check(!Pro.markerMatchesTag("alhift-43", Pro.EXPECTED_TAG), "old marker rejected");
         check(!Pro.markerMatchesTag("alhift-40+g9ab0e17e+abi2", Pro.EXPECTED_TAG), "previous build marker rejected");
+        check(!Pro.markerMatchesTag(Pro.VER, "alhift-5.0+g41cbb9a2+abi2"), "old v5.0 binary rejected");
+        check(!Pro.markerMatchesTag(Pro.VER, "alhift-4.3+gdf9cd622+abi2"), "old v4.3 binary rejected");
         check(!Pro.markerMatchesTag(Pro.VER, "alhift-old"), "wrong binary rejected");
         check(!Pro.markerMatchesTag(Pro.VER, null), "legacy binary needs legacy marker");
         check(Pro.markerMatchesTag(Pro.cacheMarker(null), null), "legacy marker matches null tag");
-        eq(Pro.cacheMarker(Pro.EXPECTED_TAG), Pro.VER, "v4.3 marker written");
+        eq(Pro.cacheMarker(Pro.EXPECTED_TAG), Pro.VER, "v5.1 marker written");
         eq(Pro.cacheMarker(null), Pro.VER + "|legacy", "legacy marker written");
     }
 
@@ -371,6 +377,7 @@ public final class EnginePipelineTest {
     }
 
     private static void testKernelStderrParsing() {
+        eq(Engine.profWrote("wrote 242 frames dup=2 cut=0 retime=1 peak=83103KB"), 242, "parse wrote v5 retime");
         eq(Engine.profWrote("wrote 242 frames dup=2 cut=0 peak=1458KB"), 242, "parse wrote new");
         eq(Engine.profWrote("wrote 24 frames dup=1"), 24, "parse wrote legacy");
         eq(Engine.profWrote("garbage"), -1, "parse wrote bad");

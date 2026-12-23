@@ -18,10 +18,10 @@ import java.io.ByteArrayOutputStream;
 final class Pro {
 
     // 当前 APK 自带内核的 build-tag 基线。内核二进制换了必须同步改这里和 VER，
-    // 否则老装机上会继续用 files/bin 里缓存的旧内核（旧内核可能不认 --tier/--dedup）。
-    static final String EXPECTED_TAG = "alhift-4.3+gdf9cd622+abi2";
-    // 缓存标记：把 build-tag 写进标记文件，和旧版笼统的 "alhift-30" 及前序构建区分开。
-    static final String VER = "alhift-43+gdf9cd622+abi2";
+    // 否则老装机上会继续用 files/bin 里缓存的旧内核（旧内核可能残留 v5.0/v4.3）。
+    static final String EXPECTED_TAG = "alhift-5.1+gcca8b3c2+abi2";
+    // 缓存标记：把 build-tag 写进标记文件，和旧版 1.4 的 "alhift-50+g41cbb9a2+abi2" 严格区分开。
+    static final String VER = "alhift-51+gcca8b3c2+abi2";
     static final String LEGACY_SUFFIX = "|legacy";
 
     private static String cached;
@@ -40,8 +40,9 @@ final class Pro {
             return false;
         }
         String t = tag.trim();
-        // 精确基线之外，同属 4.3 版、ABI2 的后续重建（新 commit hash）也兼容 --tier/--dedup 契约。
-        return EXPECTED_TAG.equals(t) || (t.startsWith("alhift-4.3+") && t.contains("+abi2"));
+        // 精确基线之外，同属 5.1 版、ABI2 的后续重建（新 commit hash）也兼容 --tier/--dedup 契约；
+        // 旧版 5.0/4.3/4.0/3.0 一律拒绝并强制从 assets 刷新。
+        return EXPECTED_TAG.equals(t) || (t.startsWith("alhift-5.1+") && t.contains("+abi2"));
     }
 
     static boolean markerMatchesTag(String marker, String tag) {

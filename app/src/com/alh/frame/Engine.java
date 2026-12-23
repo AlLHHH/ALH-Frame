@@ -716,13 +716,18 @@ public class Engine {
         }
         cap = Math.min(cap, Math.max(1, totalOut / 24));
 
-        // 每路峰值内存（MB）：200 MB 固定开销 + 220 MB/百万像素，下限 360 MB；
-        // Pro 要额外放低分辨率稠密流场和全分辨率精修场（逐像素 float 场），再乘 1.3。
-        // 取可用内存的 60%，剩下 40% 留给系统、相册落盘和编解码缓冲。
+        // 每路峰值内存（MB）：v5.1 全线采用低分辨率中点流 + 全分辨率零 Scatter 顺序 Gather，
+        // 1080p 内核自身峰值已压到 Lite ~21MB / Std ~52MB / Pro ~56MB；
+        // 按档位精准下调单路预算，真正释放手机端 Lite 并发速度，避免 Lite 被旧高预算卡死并发。
         double mp = (double) ii.w * ii.h / 1000000.0;
-        double perWorkerMb = Math.max(360, 200 + 220 * mp);
-        if (profile == PROFILE_PRO) {
-            perWorkerMb *= 1.3;
+        double perWorkerMb;
+        if (profile == PROFILE_LITE) {
+            perWorkerMb = Math.max(200, 120 + 95 * mp);
+        } else {
+            perWorkerMb = Math.max(320, 180 + 180 * mp);
+            if (profile == PROFILE_PRO) {
+                perWorkerMb *= 1.08;
+            }
         }
         long mem = memAvailableMb();
         int workers = cap;

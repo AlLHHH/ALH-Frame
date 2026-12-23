@@ -19,6 +19,10 @@ int     interp(Engine* e,
                const uint8_t* y1, const uint8_t* u1, const uint8_t* v1,
                int n_out, const float* times,
                uint8_t* out, size_t out_cap);
+// 判定两帧是否为噪声/编码级的重复帧（供 CLI Span-based 动漫去重重定时使用）
+bool    is_dup_pair(Engine* e,
+                    const uint8_t* y0, const uint8_t* u0, const uint8_t* v0,
+                    const uint8_t* y1, const uint8_t* u1, const uint8_t* v1);
 const AlhStats* stats(const Engine* e);
 int     threads(const Engine* e);
 uint32_t fingerprint(int tier);

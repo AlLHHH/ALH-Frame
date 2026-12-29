@@ -8,4 +8,4 @@
 - 含 `minterpolate` 滤镜（构建时需 `--enable-gpl --enable-avfilter`，非 free 组件）
 - 建议一并保留 `-version` 输出，应用启动时会自检
 
-体积约 39 MB，所以不入库。发布页的 APK 已经内置，从源码构建才需要自己准备。
+原独立版 APK 内置的程序约 39 MB，不随仓库分发。复现旧工程时，请参考[源码与重建说明](../../../docs/BUILD-SOURCE.md)。

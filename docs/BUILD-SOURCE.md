@@ -1,4 +1,4 @@
-# 从源码重建内置 ffmpeg
+# 从源码重建旧版 ALH-Frame 使用的 FFmpeg
 
 APK 里的 `app/assets/ff/ffmpeg` 是 arm64-v8a 静态二进制，由 FFmpeg 源码编译。这个目录说明怎么把它做出来，以及源码从哪里拿。
 
@@ -6,10 +6,9 @@ APK 里的 `app/assets/ff/ffmpeg` 是 arm64-v8a 静态二进制，由 FFmpeg 源
 
 | 内容 | 链接 | 大小 | sha256 |
 | --- | --- | --- | --- |
-| FFmpeg 9.0.2 源码 | [ffmpeg-9.0.2-source.tar.xz](https://github.com/AlLHHH/ALH-Frame/releases/download/v1.0.0/ffmpeg-9.0.2-source.tar.xz) | 12,040,788 B | `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e` |
-| 官方同版本 | <https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz> | 同上 | 同上 |
+| FFmpeg 9.0.2 源码 | [ffmpeg-9.0.2.tar.xz](https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz) | 12,040,788 B | `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e` |
 
-发布页上的源码包与官方 tarball 字节一致，只是放在 GitHub 上多一条可达路径。构建时未修改 FFmpeg 源码。
+独立版下架后，请使用上表中的官方链接。该文件与原发布附件 `ffmpeg-9.0.2-source.tar.xz` 的 SHA-256 一致。构建时未修改 FFmpeg 源码。
 
 ## 外部库
 
@@ -68,4 +67,4 @@ FFmpeg 的 `--enable-version3` 决定了整个二进制按 GPLv3 分发，这一
 
 ## 拿不到源码怎么办
 
-发布页的源码包已经覆盖 FFmpeg 本体。外部库按上表的仓库地址自取。如果你需要本构建实际用到的那份完整源码树（含各库的确切 commit），在 issue 里说一声，作者会打包提供，这条承诺自发布日起三年有效，符合 GPLv3 第 6 条 b 项。
+上方的源码包含 FFmpeg 本体。外部库见表中各自的仓库。如果你需要旧版构建实际使用的完整源码树（含各库的确切 commit），请在[仓库 Issues](https://github.com/AlLHHH/ALH-Frame/issues) 中提出，作者会打包提供。这项承诺自对应版本发布日起三年内有效。

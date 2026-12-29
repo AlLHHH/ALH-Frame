@@ -1,4 +1,6 @@
-# 构建与运行
+# 历史工程 · ALH-Frame 独立版构建与运行
+
+独立版已停止发布。本文保留旧工程的复现步骤。开发引擎请查看[内核构建说明](../native/README.md)，在手机上使用请前往 [ALH Pro 手机版](https://github.com/AlLHHH/ALH-Pro-Mobile)。
 
 ## 目录
 
